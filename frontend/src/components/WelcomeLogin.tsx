@@ -1,7 +1,7 @@
 import React, { useState } from 'react'
-import { ArrowRight, BriefcaseBusiness, Check, CheckCircle2, Copy, Cpu, Loader2, Sparkles, UsersRound } from 'lucide-react'
+import { ArrowRight, BriefcaseBusiness, Check, CheckCircle2, Copy, Loader2, Sparkles, UsersRound } from 'lucide-react'
 import { fetchPublicDemoCredentials, loginUser, setAuthToken } from '../services/api'
-import { TubesBackground } from './TubesBackground'
+import { LoginRibbonScene } from './LoginRibbonScene'
 import type { UserProfile } from '../types'
 
 interface WelcomeLoginProps {
@@ -64,12 +64,17 @@ export const WelcomeLogin: React.FC<WelcomeLoginProps> = ({ onAuthenticated }) =
   }
 
   return <main className="welcome-login-page">
-    <TubesBackground />
+    <video className="welcome-login-video" autoPlay muted loop playsInline preload="auto" aria-hidden="true">
+      <source src="https://d8j0ntlcm91z4.cloudfront.net/user_38xzZboKViGWJOttwIXH07lWA1P/hf_20260315_073750_51473149-4350-4920-ae24-c8214286f323.mp4" type="video/mp4" />
+    </video>
+    <div className="welcome-video-atmosphere" aria-hidden="true" />
+    <LoginRibbonScene />
     <div className="welcome-login-grain" aria-hidden="true" />
     <div className="welcome-login-content">
       <header className="welcome-brand">
-        <span className="welcome-brand-icon"><Cpu size={25} aria-hidden="true" /></span>
-        <span><strong>SYNORA</strong><small>Knowledge continuity, made clear.</small></span>
+        <span className="welcome-brand-glow" aria-hidden="true" />
+        <strong>SYNORA</strong>
+        <small>Knowledge continuity, made clear.</small>
       </header>
 
       <section className="welcome-intro" aria-labelledby="welcome-title">
@@ -133,8 +138,8 @@ export const WelcomeLogin: React.FC<WelcomeLoginProps> = ({ onAuthenticated }) =
         <div className="welcome-joiner-steps">{['Get project', 'Verify sources', 'Extract files & knowledge', 'Review extracted info', 'Build memory graph', 'Recreate environment', 'Complete setup checks', 'Review alerts'].map((step, index) => <span key={step}><b>{index + 1}</b>{step}</span>)}</div>
       </section>
 
-      <footer className="welcome-login-footer"><span>Secure sign-in with your Synora account</span><span>Access is determined by your account permissions.</span></footer>
       <section className="welcome-employee-signin"><button type="button" onClick={() => setShowEmployeeSignIn((shown) => !shown)}>{showEmployeeSignIn ? 'Hide employee account sign-in' : 'Already added as an employee? Sign in with your account'}</button>{showEmployeeSignIn && <form onSubmit={(event) => void signInExistingEmployee(event)}><input required type="email" autoComplete="username" placeholder="Employee email" value={employeeCredentials.email} onChange={(event) => setEmployeeCredentials({ ...employeeCredentials, email: event.target.value })} /><input required type="password" autoComplete="current-password" placeholder="Password" value={employeeCredentials.password} onChange={(event) => setEmployeeCredentials({ ...employeeCredentials, password: event.target.value })} />{employeeSignInError && <p role="alert">{employeeSignInError}</p>}<button type="submit" disabled={employeeSigningIn}>{employeeSigningIn ? 'Signing in…' : 'Sign in as employee'}</button></form>}</section>
+      <footer className="welcome-login-footer"><span>Secure sign-in with your Synora account</span><span>Access is determined by your account permissions.</span></footer>
     </div>
   </main>
 
@@ -176,8 +181,26 @@ interface LoginCardProps {
   onSubmit: () => void
 }
 
-const LoginCard: React.FC<LoginCardProps> = ({ role, title, description, features, icon, loading, disabled, error, credentials, copied, onCopy, onSubmit }) => (
-  <article className={`login-role-card ${role}`}>
+const LoginCard: React.FC<LoginCardProps> = ({ role, title, description, features, icon, loading, disabled, error, credentials, copied, onCopy, onSubmit }) => {
+  const handlePointerMove = (event: React.PointerEvent<HTMLElement>) => {
+    if (event.pointerType !== 'mouse' || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return
+    const bounds = event.currentTarget.getBoundingClientRect()
+    const x = (event.clientX - bounds.left) / bounds.width
+    const y = (event.clientY - bounds.top) / bounds.height
+    event.currentTarget.style.setProperty('--mouse-x', `${x * 100}%`)
+    event.currentTarget.style.setProperty('--mouse-y', `${y * 100}%`)
+    event.currentTarget.style.setProperty('--card-rotate-x', `${(0.5 - y) * 4}deg`)
+    event.currentTarget.style.setProperty('--card-rotate-y', `${(x - 0.5) * 5}deg`)
+  }
+
+  const handlePointerLeave = (event: React.PointerEvent<HTMLElement>) => {
+    event.currentTarget.style.removeProperty('--mouse-x')
+    event.currentTarget.style.removeProperty('--mouse-y')
+    event.currentTarget.style.removeProperty('--card-rotate-x')
+    event.currentTarget.style.removeProperty('--card-rotate-y')
+  }
+
+  return <article className={`login-role-card ${role}`} onPointerMove={handlePointerMove} onPointerLeave={handlePointerLeave}>
     <div className="login-role-heading">
       <span className="login-role-icon">{icon}</span>
       <div><h2>{title}</h2><p>{description}</p></div>
@@ -196,4 +219,4 @@ const LoginCard: React.FC<LoginCardProps> = ({ role, title, description, feature
       </button>
     </div>
   </article>
-)
+}

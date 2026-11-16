@@ -181,6 +181,8 @@ def test_graph_retrieval_and_structure():
                 "IMPLEMENTS",
                 "MAINTAINS",
                 "DOCUMENTED_IN",
+                "SUPPORTED_BY",
+                "PART_OF",
                 "BLOCKED_BY",
                 "OWNS",
                 "INTERACTS_WITH",
@@ -217,11 +219,26 @@ def test_graph_source_evidence_relationships():
         relation_types = {e["relation_type"] for e in data["edges"]}
         assert len(relation_types) > 0
 
-        # Check documented_in edges link from extracted items to document
+        nodes_by_id = {node["id"]: node for node in data["nodes"]}
+
+        # Extracted knowledge points to its document and supporting chunk separately.
         doc_edges = [e for e in data["edges"] if e["relation_type"] == "DOCUMENTED_IN"]
+        assert doc_edges
         for de in doc_edges:
-            tgt_node = next(n for n in data["nodes"] if n["id"] == de["target"])
-            assert tgt_node["node_type"] == "document"
+            assert nodes_by_id[de["source"]]["node_type"] != "chunk"
+            assert nodes_by_id[de["target"]]["node_type"] == "document"
+
+        supported_by_edges = [e for e in data["edges"] if e["relation_type"] == "SUPPORTED_BY"]
+        assert supported_by_edges
+        for edge in supported_by_edges:
+            assert nodes_by_id[edge["source"]]["node_type"] != "chunk"
+            assert nodes_by_id[edge["target"]]["node_type"] == "chunk"
+
+        part_of_edges = [e for e in data["edges"] if e["relation_type"] == "PART_OF"]
+        assert part_of_edges
+        for edge in part_of_edges:
+            assert nodes_by_id[edge["source"]]["node_type"] == "chunk"
+            assert nodes_by_id[edge["target"]]["node_type"] == "document"
 
 
 def test_vector_embedding_provider_deterministic():

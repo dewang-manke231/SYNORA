@@ -16,6 +16,8 @@ def normalize_db_url(raw_url: Optional[str]) -> str:
     - Preserves SQLite schemes: 'sqlite:///...'
     """
     if not raw_url:
+        if settings.ENVIRONMENT.strip().lower() == "production":
+            raise ValueError("DATABASE_URL must be configured in production.")
         return "sqlite:///./synora.db"
     clean_url = raw_url.strip()
     if clean_url.startswith("postgres://"):

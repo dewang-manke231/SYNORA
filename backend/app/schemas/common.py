@@ -183,6 +183,7 @@ class SentinelScanRequest(BaseModel):
 
 
 class SentinelScanResponse(BaseModel):
+    scan_id: Optional[str] = None
     message: str
     scanned_handovers_count: int
     new_findings_created: int
@@ -191,8 +192,19 @@ class SentinelScanResponse(BaseModel):
     detected_findings: List[RiskAlert]
 
 
+class SentinelScanHistoryItem(BaseModel):
+    scan_id: str
+    project_id: str
+    timestamp: datetime
+    scanned_handovers_count: Optional[int] = None
+    new_findings_created: Optional[int] = None
+    active_findings_total: Optional[int] = None
+    integrity_score: Optional[float] = None
+    active_finding_ids: Optional[List[str]] = None
+
+
 class SentinelRemediateRequest(BaseModel):
-    action: str = "resolve"  # resolve, acknowledge, request_changes
+    action: str = "resolve"  # resolve, acknowledge, dismiss, request_changes
     actor_name: str = "Reviewing Manager"
     notes: Optional[str] = None
 
@@ -229,6 +241,7 @@ class KnowledgeVerificationRequest(BaseModel):
     notes: Optional[str] = None
     modified_label: Optional[str] = None
     modified_details: Optional[str] = None
+    modified_owner: Optional[str] = None
 
 
 class KnowledgeExtractRequest(BaseModel):
@@ -525,6 +538,7 @@ class EmbeddingStatusResponse(BaseModel):
 class ManifestInspectionResult(BaseModel):
     stack_type: str
     detected_frameworks: List[str]
+    detected_ides: List[str] = Field(default_factory=list)
     python_version: Optional[str] = None
     node_version: Optional[str] = None
     manifest_files_found: List[str]
@@ -619,7 +633,7 @@ class UserRegisterRequest(BaseModel):
     password: str = Field(min_length=8, description="Password must be at least 8 characters")
     full_name: str
     role: str = Field(default="employee", description="Role: employee, manager, or admin")
-    organization_name: Optional[str] = "Default Organization"
+    organization_name: Optional[str] = None
 
 
 class EmployeeCreateRequest(BaseModel):

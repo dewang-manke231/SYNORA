@@ -67,6 +67,46 @@ class Settings(BaseSettings):
     def validate_auth_configuration(self):
         environment = self.ENVIRONMENT.strip().lower()
 
+        if environment == "production":
+            database_url = self.DATABASE_URL.strip().lower()
+            if not database_url.startswith((
+                "postgres://",
+                "postgresql://",
+                "postgresql+psycopg2://",
+            )):
+                raise ValueError(
+                    "Production requires DATABASE_URL to use PostgreSQL; "
+                    "SQLite is supported only outside production."
+                )
+
+            if self.STORAGE_PROVIDER.strip().lower() != "supabase":
+                raise ValueError("Production requires STORAGE_PROVIDER=supabase.")
+            if not self.SUPABASE_URL or not self.SUPABASE_URL.strip().lower().startswith("https://"):
+                raise ValueError("Production requires an HTTPS SUPABASE_URL.")
+            if not self.SUPABASE_SERVICE_ROLE_KEY or not self.SUPABASE_SERVICE_ROLE_KEY.strip():
+                raise ValueError("Production requires SUPABASE_SERVICE_ROLE_KEY.")
+            if not self.SUPABASE_STORAGE_BUCKET.strip():
+                raise ValueError("Production requires SUPABASE_STORAGE_BUCKET.")
+
+            if self.LLM_PROVIDER.strip().lower() != "gemini":
+                raise ValueError("Production requires LLM_PROVIDER=gemini.")
+            if self.EMBEDDING_PROVIDER.strip().lower() != "gemini":
+                raise ValueError("Production requires EMBEDDING_PROVIDER=gemini.")
+            if (
+                not self.GEMINI_API_KEY
+                or not self.GEMINI_API_KEY.strip()
+                or self.GEMINI_API_KEY.strip().lower().startswith(("your_", "placeholder", "replace-with"))
+            ):
+                raise ValueError("Production requires a configured GEMINI_API_KEY.")
+
+            if not self.CORS_ORIGINS or any(
+                not origin.strip().lower().startswith("https://")
+                for origin in self.CORS_ORIGINS
+            ):
+                raise ValueError(
+                    "Production CORS_ORIGINS must contain only HTTPS frontend origins."
+                )
+
         if self.DEMO_LOGIN_ENABLED is None:
             self.DEMO_LOGIN_ENABLED = environment in {
                 "development",

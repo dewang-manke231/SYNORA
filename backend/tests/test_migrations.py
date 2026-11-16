@@ -6,10 +6,13 @@ Verifies that:
 3. Migrations can be downgraded and upgraded again without orphaned schema state.
 """
 import os
+from pathlib import Path
 import pytest
 from alembic.config import Config
 from alembic import command
 from sqlalchemy import create_engine, inspect
+from app.core.config import settings
+from app.core.seed import init_db
 
 
 def test_alembic_upgrade_downgrade():
@@ -20,7 +23,7 @@ def test_alembic_upgrade_downgrade():
     test_db_url = f"sqlite:///./{test_db_file}"
 
     # Setup Alembic Config object pointing to alembic.ini
-    alembic_cfg = Config("alembic.ini")
+    alembic_cfg = Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
     alembic_cfg.set_main_option("sqlalchemy.url", test_db_url)
 
     # 1. Run upgrade head
@@ -79,4 +82,10 @@ def test_alembic_upgrade_downgrade():
             os.remove(test_db_file)
         except Exception:
             pass
+
+
+def test_production_startup_refuses_unversioned_existing_schema(monkeypatch):
+    monkeypatch.setattr(settings, "ENVIRONMENT", "production")
+    with pytest.raises(RuntimeError, match="no Alembic version"):
+        init_db()
 

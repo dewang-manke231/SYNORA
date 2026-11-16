@@ -3,7 +3,7 @@ from typing import List, Optional
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.models import SentinelEvent, Project, Handover, User
+from app.models import SentinelEvent, Project, Handover, User, AuditLog, generate_uuid
 from app.services.sentinel import SentinelService
 from app.core.security import (
     require_role,
@@ -17,11 +17,46 @@ from app.schemas.common import (
     SentinelOverviewResponse,
     SentinelScanRequest,
     SentinelScanResponse,
+    SentinelScanHistoryItem,
     SentinelRemediateRequest,
     SentinelRemediateResponse,
 )
 
 router = APIRouter()
+
+
+@router.get("/history", response_model=List[SentinelScanHistoryItem])
+def get_sentinel_scan_history(
+    project_id: str = Query(..., description="Project whose Sentinel scans should be listed"),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> List[SentinelScanHistoryItem]:
+    verify_project_organization_access(project_id, current_user, db)
+    records = (
+        db.query(AuditLog)
+        .filter(
+            AuditLog.action == "RUN_SENTINEL_SCAN",
+            AuditLog.entity_type == "PROJECT",
+            AuditLog.entity_id == project_id,
+        )
+        .order_by(AuditLog.timestamp.desc())
+        .limit(20)
+        .all()
+    )
+    history = []
+    for record in records:
+        details = record.details or {}
+        history.append(SentinelScanHistoryItem(
+            scan_id=details.get("scan_id") or record.id,
+            project_id=project_id,
+            timestamp=record.timestamp,
+            scanned_handovers_count=details.get("scanned_handovers_count"),
+            new_findings_created=details.get("new_findings_discovered"),
+            active_findings_total=details.get("active_findings_count"),
+            integrity_score=details.get("integrity_score"),
+            active_finding_ids=details.get("active_finding_ids"),
+        ))
+    return history
 
 
 @router.get("/overview", response_model=SentinelOverviewResponse)
@@ -104,6 +139,7 @@ def trigger_sentinel_scan(
     completion claims, contradictory deliverables, and missing environment setup instructions.
     """
     actor = request.actor_name or "Sentinel Integrity Scanner"
+    scan_id = generate_uuid("scan-")
     total_new = 0
     all_findings: List[SentinelEvent] = []
     scanned_handovers = 0
@@ -132,7 +168,7 @@ def trigger_sentinel_scan(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Project with ID '{request.project_id}' not found.",
             )
-        count, evs, summary = SentinelService.scan_project(db, project.id, actor_name=actor)
+        count, evs, summary = SentinelService.scan_project(db, project.id, actor_name=actor, scan_id=scan_id)
         total_new += count
         all_findings.extend(evs)
         scanned_handovers = len(project.handovers or [])
@@ -144,7 +180,7 @@ def trigger_sentinel_scan(
             project_query = project_query.filter(Project.id.in_(allowed_projects)) if allowed_projects else project_query.filter(Project.id == "__no_access__")
         projects = project_query.all()
         for p in projects:
-            count, evs, summary = SentinelService.scan_project(db, p.id, actor_name=actor)
+            count, evs, summary = SentinelService.scan_project(db, p.id, actor_name=actor, scan_id=scan_id)
             total_new += count
             all_findings.extend(evs)
             scanned_handovers += len(p.handovers or [])
@@ -157,6 +193,7 @@ def trigger_sentinel_scan(
     active_count = active_query.count()
 
     return SentinelScanResponse(
+        scan_id=scan_id,
         message=f"Sentinel integrity scan complete. Discovered {total_new} new finding(s).",
         scanned_handovers_count=scanned_handovers,
         new_findings_created=total_new,

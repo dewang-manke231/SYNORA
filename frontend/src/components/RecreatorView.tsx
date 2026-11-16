@@ -15,6 +15,7 @@ import {
   getEnvExampleDownloadUrl,
   getDockerComposeDownloadUrl,
   fetchProjects,
+  intakeProjectZip,
 } from '../services/api'
 import {
   Terminal,
@@ -33,11 +34,13 @@ import {
   CheckSquare,
   Square,
   FileText,
+  Upload,
+  X,
   Clock,
   User,
 } from 'lucide-react'
 
-export const RecreatorView: React.FC<{ projectId?: string; onAskAssistant?: (projectId: string, projectName?: string) => void }> = ({ projectId, onAskAssistant }) => {
+export const RecreatorView: React.FC<{ projectId?: string; onAskAssistant?: (projectId: string, projectName?: string) => void }> = ({ projectId }) => {
   // Projects state
   const [projects, setProjects] = useState<Array<{ id: string; name: string }>>([])
   const [selectedProjectId, setSelectedProjectId] = useState<string>('')
@@ -54,6 +57,11 @@ export const RecreatorView: React.FC<{ projectId?: string; onAskAssistant?: (pro
   const [updatingStepId, setUpdatingStepId] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [successMessage, setSuccessMessage] = useState<string | null>(null)
+  const [addProjectOpen, setAddProjectOpen] = useState(false)
+  const [newProjectName, setNewProjectName] = useState('')
+  const [projectArchive, setProjectArchive] = useState<File | null>(null)
+  const [addingProject, setAddingProject] = useState(false)
+  const [uploadProgress, setUploadProgress] = useState(0)
 
   // UI tabs & toggles
   const [activeTab, setActiveTab] = useState<'quickstart' | 'checklist' | 'readiness' | 'export'>('quickstart')
@@ -175,6 +183,30 @@ export const RecreatorView: React.FC<{ projectId?: string; onAskAssistant?: (pro
     }
   }
 
+  const handleAddProject = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    if (!projectArchive || !newProjectName.trim()) return
+    setAddingProject(true)
+    setUploadProgress(0)
+    setError(null)
+    try {
+      const result = await intakeProjectZip(newProjectName.trim(), projectArchive, setUploadProgress)
+      const rows = await fetchProjects()
+      setProjects(rows.map((project) => ({ id: project.id, name: project.name })))
+      setSelectedProjectId(result.project_id)
+      setAddProjectOpen(false)
+      setNewProjectName('')
+      setProjectArchive(null)
+      setSuccessMessage('Project added. Its indexed files are being loaded into the environment report.')
+      window.setTimeout(() => setSuccessMessage(null), 5000)
+    } catch (err: any) {
+      setError(err.message || 'Could not add project')
+    } finally {
+      setAddingProject(false)
+      setUploadProgress(0)
+    }
+  }
+
   // Handle checklist step toggle
   const handleToggleChecklistStep = async (step: OnboardingChecklistStep) => {
     if (!selectedProjectId) return
@@ -230,18 +262,11 @@ export const RecreatorView: React.FC<{ projectId?: string; onAskAssistant?: (pro
           <div className="flex items-center gap-2 mb-2 flex-wrap">
             <span className="hero-badge flex items-center gap-1.5">
               <Cpu size={14} className="text-cyan-400" />
-              Module 8: Environment Recreator & Deterministic Onboarding Engine
-            </span>
-              <span className="px-2 py-0.5 rounded text-xs font-mono font-semibold bg-emerald-950/70 text-emerald-400 border border-emerald-800/40">
-              Uploaded Project Guidance
-            </span>
-            <span className="px-2 py-0.5 rounded text-xs font-mono font-semibold bg-indigo-950/60 text-indigo-400 border border-indigo-800/40">
-              Secret-safe guidance
+              Environment setup
             </span>
           </div>
 
           <h2 className="hero-title">Environment Recreator</h2>
-          {onAskAssistant && <button className="secondary-btn recreator-ai-help" onClick={() => onAskAssistant(selectedProjectId, projects.find((project) => project.id === selectedProjectId)?.name)}>Ask AI about this setup</button>}
           <p className="hero-desc">
             Inspect uploaded project manifests and generate setup guidance. Commands and prerequisites still require local validation.
             Incoming engineers receive OS startup sequences, redacted configuration runbooks,
@@ -280,6 +305,9 @@ export const RecreatorView: React.FC<{ projectId?: string; onAskAssistant?: (pro
                   </option>
                 ))}
               </select>
+              <button className="secondary-btn flex items-center gap-2" onClick={() => setAddProjectOpen(true)}>
+                <Upload size={14} /> Add project
+              </button>
             </div>
           </div>
         </div>
@@ -318,6 +346,12 @@ export const RecreatorView: React.FC<{ projectId?: string; onAskAssistant?: (pro
               </div>
             </div>
             <div className="recreator-stack-group">
+              <h4>Development IDEs</h4>
+              <div className="recreator-stack-chips">
+                {inspection.detected_ides?.length ? inspection.detected_ides.map((ide) => <span className="recreator-stack-chip" key={ide}>{ide}</span>) : <span className="recreator-stack-empty">No IDE configuration found in the uploaded files</span>}
+              </div>
+            </div>
+            <div className="recreator-stack-group">
               <h4>Frameworks &amp; tools</h4>
               <div className="recreator-stack-chips">
                 {inspection.detected_frameworks.length ? inspection.detected_frameworks.map((framework) => <span className="recreator-stack-chip" key={framework}>{framework}</span>) : <span className="recreator-stack-empty">No frameworks detected</span>}
@@ -342,50 +376,63 @@ export const RecreatorView: React.FC<{ projectId?: string; onAskAssistant?: (pro
         </section>
       )}
 
+      {addProjectOpen && (
+        <div className="auth-modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !addingProject) setAddProjectOpen(false) }}>
+          <section className="auth-modal-panel" role="dialog" aria-modal="true" aria-labelledby="recreator-add-project-title">
+            <header className="auth-modal-header">
+              <div><h2 id="recreator-add-project-title" className="auth-modal-title">Add a project</h2><p className="auth-modal-subtitle">Upload a ZIP so Synora can inspect its manifests, languages, frameworks, and IDE configuration.</p></div>
+              <button type="button" className="secondary-btn" aria-label="Close" disabled={addingProject} onClick={() => setAddProjectOpen(false)}><X size={16} /></button>
+            </header>
+            <form className="auth-modal-form" onSubmit={handleAddProject}>
+              <label className="auth-modal-label" htmlFor="recreator-project-name">Project name</label>
+              <input id="recreator-project-name" className="auth-modal-input" value={newProjectName} onChange={(event) => setNewProjectName(event.target.value)} maxLength={120} required placeholder="e.g. Payments Platform" />
+              <label className="auth-modal-label" htmlFor="recreator-project-archive">Project ZIP archive</label>
+              <input id="recreator-project-archive" className="auth-modal-input" type="file" accept=".zip,application/zip" required onChange={(event) => setProjectArchive(event.target.files?.[0] || null)} />
+              {addingProject && <div className="recreator-upload-status" role="status"><span>{uploadProgress < 100 ? `Uploading archive… ${uploadProgress}%` : 'Indexing project files…'}</span><progress max="100" value={uploadProgress} /></div>}
+              <footer className="auth-modal-actions">
+                <button type="button" className="secondary-btn" disabled={addingProject} onClick={() => setAddProjectOpen(false)}>Cancel</button>
+                <button type="submit" className="primary-btn" disabled={addingProject || !projectArchive}>{addingProject ? 'Adding project…' : 'Add and inspect project'}</button>
+              </footer>
+            </form>
+          </section>
+        </div>
+      )}
+
       {/* Navigation Tabs */}
-      <div className="flex items-center gap-2 border-b border-slate-800 mb-6 pb-2 overflow-x-auto">
+      <div className="recreator-tabs" role="tablist" aria-label="Environment Recreator sections">
         <button
+          role="tab" aria-selected={activeTab === 'quickstart'}
           onClick={() => setActiveTab('quickstart')}
-          className={`flex items-center gap-2 px-4 py-2 rounded-md text-xs font-semibold transition-all ${
-            activeTab === 'quickstart'
-              ? 'bg-indigo-600 text-white shadow-lg shadow-indigo-600/30'
-              : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/50'
-          }`}
+          className={`recreator-tab ${activeTab === 'quickstart' ? 'is-active' : ''}`}
         >
           <Terminal size={14} />
           <span>OS Quickstart Sequences</span>
         </button>
 
         <button
+          role="tab" aria-selected={activeTab === 'checklist'}
           onClick={() => setActiveTab('checklist')}
-          className={`flex items-center gap-2 px-4 py-2 rounded-md text-xs font-semibold transition-all ${
-            activeTab === 'checklist'
-              ? 'bg-indigo-600 text-white shadow-lg shadow-indigo-600/30'
-              : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/50'
-          }`}
+          className={`recreator-tab ${activeTab === 'checklist' ? 'is-active' : ''}`}
         >
           <CheckSquare size={14} />
           <span>Interactive Onboarding Checklist</span>
           {checklist && (
-            <span className="ml-1 px-1.5 py-0.2 rounded-full text-[10px] bg-slate-800 text-slate-300">
+            <span className="recreator-tab-count">
               {checklist.completed_steps}/{checklist.total_steps}
             </span>
           )}
         </button>
 
         <button
+          role="tab" aria-selected={activeTab === 'readiness'}
           onClick={() => setActiveTab('readiness')}
-          className={`flex items-center gap-2 px-4 py-2 rounded-md text-xs font-semibold transition-all ${
-            activeTab === 'readiness'
-              ? 'bg-indigo-600 text-white shadow-lg shadow-indigo-600/30'
-              : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/50'
-          }`}
+          className={`recreator-tab ${activeTab === 'readiness' ? 'is-active' : ''}`}
         >
           <ShieldCheck size={14} />
           <span>Readiness & Diagnostics</span>
           {readiness && (
             <span
-              className={`ml-1 px-1.5 py-0.2 rounded-full text-[10px] font-mono ${
+              className={`recreator-tab-count ${
                 readiness.status === 'ready'
                   ? 'bg-emerald-950 text-emerald-300'
                   : 'bg-amber-950 text-amber-300'
@@ -397,12 +444,9 @@ export const RecreatorView: React.FC<{ projectId?: string; onAskAssistant?: (pro
         </button>
 
         <button
+          role="tab" aria-selected={activeTab === 'export'}
           onClick={() => setActiveTab('export')}
-          className={`flex items-center gap-2 px-4 py-2 rounded-md text-xs font-semibold transition-all ${
-            activeTab === 'export'
-              ? 'bg-indigo-600 text-white shadow-lg shadow-indigo-600/30'
-              : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/50'
-          }`}
+          className={`recreator-tab ${activeTab === 'export' ? 'is-active' : ''}`}
         >
           <FileCode size={14} />
           <span>Export Configurations & Docker</span>
@@ -411,38 +455,31 @@ export const RecreatorView: React.FC<{ projectId?: string; onAskAssistant?: (pro
 
       {/* TAB 1: OS QUICKSTART SEQUENCES */}
       {activeTab === 'quickstart' && (
-        <div className="space-y-6">
-          <div className="card p-5 bg-slate-900/60 border border-slate-800 rounded-lg">
-            <div className="flex items-center justify-between flex-wrap gap-4 mb-4">
+        <div className="recreator-content-stack">
+          <div className="recreator-quickstart-panel">
+            <div className="recreator-quickstart-header">
               <div>
-                <h3 className="text-base font-semibold text-slate-100 flex items-center gap-2">
+                <h3>
                   <Play size={18} className="text-indigo-400" />
                   Deterministic Developer Ramp-Up Sequence
                 </h3>
-                <p className="text-xs text-slate-400 mt-1">
-                  Validated commands tailored specifically to the project runtime. Run these in two separate terminal windows.
+                <p>
+                  Setup commands based on the uploaded project files. Review them before running; they have not been executed.
                 </p>
+                <p className="recreator-step-hint">Use the selected shell below. Start backend and frontend commands in separate terminals when the project requires both.</p>
               </div>
 
               {/* OS Shell Pill Switcher */}
-              <div className="flex items-center gap-1 bg-slate-950 p-1 rounded border border-slate-800">
+              <div className="recreator-shell-switch" role="group" aria-label="Choose command shell">
                 <button
                   onClick={() => setShellType('powershell')}
-                  className={`px-3 py-1 rounded text-xs font-mono font-medium transition-colors ${
-                    shellType === 'powershell'
-                      ? 'bg-indigo-600 text-white shadow'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
+                  className={shellType === 'powershell' ? 'is-active' : ''}
                 >
                   Windows PowerShell
                 </button>
                 <button
                   onClick={() => setShellType('bash')}
-                  className={`px-3 py-1 rounded text-xs font-mono font-medium transition-colors ${
-                    shellType === 'bash'
-                      ? 'bg-indigo-600 text-white shadow'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
+                  className={shellType === 'bash' ? 'is-active' : ''}
                 >
                   Linux / macOS Bash
                 </button>
@@ -451,9 +488,9 @@ export const RecreatorView: React.FC<{ projectId?: string; onAskAssistant?: (pro
 
             {/* Code Block with Copy Button */}
             <div className="relative group">
-              <div className="absolute top-3 right-3 z-10">
+              <div className="recreator-code-actions">
                 <button
-                  className="copy-btn flex items-center gap-1.5 text-xs bg-slate-800/90 hover:bg-slate-700 text-slate-200 px-3 py-1.5 rounded border border-slate-700"
+                  className="recreator-copy-btn"
                   onClick={() =>
                     handleCopy(
                       shellType === 'powershell'
@@ -468,7 +505,7 @@ export const RecreatorView: React.FC<{ projectId?: string; onAskAssistant?: (pro
                 </button>
               </div>
 
-              <pre className="code-block font-mono text-xs bg-slate-950 p-4 rounded-lg border border-slate-800 overflow-x-auto text-slate-200 leading-relaxed">
+              <pre className="recreator-code-block">
                 <code>
                   {shellType === 'powershell'
                     ? blueprint?.powershell_quickstart || '# Loading PowerShell script...'
@@ -478,46 +515,28 @@ export const RecreatorView: React.FC<{ projectId?: string; onAskAssistant?: (pro
             </div>
 
             {/* Key Technical Execution Notes */}
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mt-4 text-xs">
-              <div className="p-3 bg-slate-950/70 border border-slate-800/60 rounded">
-                <strong className="text-slate-200 block mb-1">
-                  {shellType === 'powershell' ? 'PowerShell Virtual Environment Activation' : 'Bash Virtualenv Activation'}
-                </strong>
-                <p className="text-slate-400">
-                  {shellType === 'powershell'
-                    ? 'Uses .\\.venv\\Scripts\\activate.ps1. If script execution is restricted, run: Set-ExecutionPolicy -Scope Process RemoteSigned'
-                    : 'Uses source .venv/bin/activate to cleanly isolate runtime dependencies in POSIX shells.'}
-                </p>
-              </div>
-              <div className="p-3 bg-slate-950/70 border border-slate-800/60 rounded">
-                <strong className="text-slate-200 block mb-1">Dual-Terminal Orchestration</strong>
-                <p className="text-slate-400">
-                  Terminal 1 runs the FastAPI backend on port 8000. Terminal 2 runs the Vite dev server with hot-module reload on port 5173.
-                </p>
-              </div>
-            </div>
+            <p className="recreator-command-notice"><ShieldCheck size={15} /> Generated from this project’s uploaded files. Commands are suggestions and have not been run or validated on your machine.</p>
           </div>
         </div>
       )}
 
       {/* TAB 2: INTERACTIVE ONBOARDING CHECKLIST */}
       {activeTab === 'checklist' && (
-        <div className="space-y-6">
-          <div className="card p-5 bg-slate-900/60 border border-slate-800 rounded-lg">
+        <div className="recreator-content-stack">
+          <div className="recreator-checklist-panel">
             {/* Header & Progress Bar */}
-            <div className="flex items-center justify-between flex-wrap gap-4 mb-4">
+            <div className="recreator-section-heading">
               <div>
                 <h3 className="text-base font-semibold text-slate-100 flex items-center gap-2">
                   <CheckSquare size={18} className="text-indigo-400" />
-                  Interactive Onboarding Checklist & Continuity Log
+                  Onboarding checklist
                 </h3>
                 <p className="text-xs text-slate-400 mt-1">
-                  Track and persist setup milestones for project: <strong className="text-slate-200">{currentProjectName}</strong>.
-                  All step updates are immutably persisted in the environment snapshot.
+                  Complete each setup step for <strong className="text-slate-200">{currentProjectName}</strong>. Your progress is saved.
                 </p>
               </div>
 
-              <div className="flex items-center gap-3">
+              <div className="recreator-progress-summary">
                 <div className="text-right">
                   <span className="text-xs font-mono text-slate-400">Completion</span>
                   <p className="text-base font-bold text-slate-100 font-mono">{checklistPercent}%</p>
@@ -532,7 +551,7 @@ export const RecreatorView: React.FC<{ projectId?: string; onAskAssistant?: (pro
             </div>
 
             {/* Actor attribution input */}
-            <div className="mb-4 p-3 bg-slate-950/70 border border-slate-800 rounded flex items-center justify-between gap-4 flex-wrap">
+            <div className="recreator-actor-row">
               <div className="flex items-center gap-2">
                 <User size={14} className="text-slate-400" />
                 <span className="text-xs text-slate-300">Acting Onboarding Engineer:</span>
@@ -547,7 +566,7 @@ export const RecreatorView: React.FC<{ projectId?: string; onAskAssistant?: (pro
             </div>
 
             {/* Checklist Step Items */}
-            <div className="space-y-3">
+            <div className="recreator-checklist-grid">
               {checklist?.steps.map((step) => {
                 const isUpdating = updatingStepId === step.id
                 return (
@@ -630,9 +649,9 @@ export const RecreatorView: React.FC<{ projectId?: string; onAskAssistant?: (pro
 
       {/* TAB 3: READINESS & PRE-FLIGHT DIAGNOSTICS */}
       {activeTab === 'readiness' && (
-        <div className="space-y-6">
+        <div className="recreator-content-stack">
           {/* Readiness Score Banner */}
-          <div className="card p-5 bg-slate-900/60 border border-slate-800 rounded-lg">
+          <div className="recreator-readiness-summary">
             <div className="flex items-center justify-between flex-wrap gap-4">
               <div className="flex items-center gap-3">
                 <div
@@ -677,12 +696,12 @@ export const RecreatorView: React.FC<{ projectId?: string; onAskAssistant?: (pro
           </div>
 
           {/* Prerequisite Checks Grid */}
-          <div className="card p-5 bg-slate-900/60 border border-slate-800 rounded-lg">
+          <div className="recreator-readiness-prerequisites">
             <h4 className="text-sm font-semibold text-slate-200 mb-4 flex items-center gap-2">
               <ShieldCheck size={16} className="text-indigo-400" />
               Runtime Prerequisite Checks
             </h4>
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div className="recreator-prerequisite-grid">
               {readiness?.prerequisites.map((chk, idx) => (
                 <div
                   key={idx}
@@ -717,7 +736,7 @@ export const RecreatorView: React.FC<{ projectId?: string; onAskAssistant?: (pro
           </div>
 
           {/* Potential Failure Modes & Mitigations */}
-          <div className="card p-5 bg-slate-900/60 border border-slate-800 rounded-lg">
+          <div className="recreator-readiness-risks">
             <h4 className="text-sm font-semibold text-slate-200 mb-4 flex items-center gap-2">
               <AlertTriangle size={16} className="text-amber-400" />
               Potential Failure Modes & Preventative Mitigations
@@ -755,7 +774,7 @@ export const RecreatorView: React.FC<{ projectId?: string; onAskAssistant?: (pro
           </div>
 
           {/* Detected vs Inferred Integrity Ledger */}
-          <div className="card p-5 bg-slate-900/60 border border-slate-800 rounded-lg">
+          <div className="recreator-readiness-audit">
             <h4 className="text-sm font-semibold text-slate-200 mb-3 flex items-center gap-2">
               <FileText size={16} className="text-cyan-400" />
               Evidence-Based Ingestion Audit (Detected vs Inferred)
@@ -763,7 +782,7 @@ export const RecreatorView: React.FC<{ projectId?: string; onAskAssistant?: (pro
             <p className="text-xs text-slate-400 mb-4">
               Synora guarantees that all dependencies, frameworks, and commands are extracted directly from committed manifests. Unevidenced packages or external services are never invented.
             </p>
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs font-mono">
+            <div className="recreator-audit-grid">
               <div className="p-3 bg-slate-950 rounded border border-slate-800">
                 <span className="text-emerald-400 font-semibold block mb-2 font-sans">
                   Confirmed Manifest Files (On Disk):
@@ -804,7 +823,7 @@ export const RecreatorView: React.FC<{ projectId?: string; onAskAssistant?: (pro
 
       {/* TAB 4: EXPORT CONFIGURATIONS & DOCKER */}
       {activeTab === 'export' && (
-        <div className="space-y-6">
+        <div className="recreator-content-stack recreator-export-grid">
           {/* Secret Redaction Guarantee Banner */}
           <div className="card p-4 bg-emerald-950/30 border border-emerald-800/60 rounded-lg flex items-center justify-between gap-4 flex-wrap">
             <div className="flex items-center gap-3">
@@ -840,7 +859,7 @@ export const RecreatorView: React.FC<{ projectId?: string; onAskAssistant?: (pro
           </div>
 
           {/* Docker Compose YAML Viewer */}
-          <div className="card p-5 bg-slate-900/60 border border-slate-800 rounded-lg">
+          <div className="recreator-export-panel">
             <div className="flex items-center justify-between mb-3">
               <div>
                 <h4 className="text-sm font-semibold text-slate-200">
@@ -866,7 +885,7 @@ export const RecreatorView: React.FC<{ projectId?: string; onAskAssistant?: (pro
           </div>
 
           {/* .env.example Viewer */}
-          <div className="card p-5 bg-slate-900/60 border border-slate-800 rounded-lg">
+          <div className="recreator-export-panel">
             <div className="flex items-center justify-between mb-3">
               <div>
                 <h4 className="text-sm font-semibold text-slate-200">

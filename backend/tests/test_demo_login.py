@@ -18,6 +18,15 @@ from app.schemas.common import DemoLoginRequest, UserLoginRequest
 def _production_settings(**overrides):
     values = {
         "ENVIRONMENT": "production",
+        "DATABASE_URL": "postgresql+psycopg2://user:password@db.example.test:5432/synora",
+        "STORAGE_PROVIDER": "supabase",
+        "SUPABASE_URL": "https://example.supabase.co",
+        "SUPABASE_SERVICE_ROLE_KEY": "test-service-role-key-not-real",
+        "SUPABASE_STORAGE_BUCKET": "synora-documents",
+        "LLM_PROVIDER": "gemini",
+        "GEMINI_API_KEY": "test-gemini-api-key-not-real",
+        "EMBEDDING_PROVIDER": "gemini",
+        "CORS_ORIGINS": ["https://synora-b9co.vercel.app"],
         "JWT_SECRET": "production-demo-test-key-0123456789abcdef0123456789abcdef",
         "DEMO_LOGIN_ENABLED": True,
         "DEMO_SEED_ENABLED": True,
@@ -36,6 +45,15 @@ def test_production_demo_flags_and_credentials_require_explicit_configuration():
         _production_settings(DEMO_SEED_ENABLED=False)
     with pytest.raises(ValueError, match="email/password configuration"):
         _production_settings(DEMO_MANAGER_PASSWORD=None)
+
+
+def test_production_requires_postgres_supabase_and_https_cors():
+    with pytest.raises(ValueError, match="requires DATABASE_URL.*PostgreSQL"):
+        _production_settings(DATABASE_URL="sqlite:///./synora.db")
+    with pytest.raises(ValueError, match="STORAGE_PROVIDER=supabase"):
+        _production_settings(STORAGE_PROVIDER="local")
+    with pytest.raises(ValueError, match="CORS_ORIGINS.*HTTPS"):
+        _production_settings(CORS_ORIGINS=["http://localhost:5173"])
 
 
 @pytest.mark.parametrize(

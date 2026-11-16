@@ -78,6 +78,15 @@ def test_archive_reports_unknown_dependencies_as_inference():
     assert dependency["evidence_type"] == "inference"
 
 
+def test_archive_skips_empty_source_files_without_aborting():
+    files, _, inventory = inspect_project_archive(make_zip({
+        "README.md": "# Empty files are harmless",
+        "src/__init__.py": "",
+    }))
+    assert [entry["path"] for entry in files] == ["README.md"]
+    assert inventory["skipped_files"] == 1
+
+
 def test_authenticated_project_intake_indexes_and_runs_existing_scans(client, db_session, monkeypatch):
     from app.api.v1.endpoints import projects
     from app.services.storage import LocalStorageProvider
@@ -109,6 +118,33 @@ def test_authenticated_project_intake_indexes_and_runs_existing_scans(client, db
     assert len(docs) == 3
     assert db_session.query(DocumentChunk).filter(DocumentChunk.document_id.in_([d.id for d in docs])).count() >= 3
     assert project.bus_factor == 0.0
+
+
+def test_identical_archive_files_are_indexed_independently_per_project(client, db_session, monkeypatch):
+    from app.models import Document
+    from app.api.v1.endpoints import projects
+    from app.services.storage import LocalStorageProvider
+    from app.core.embeddings import DeterministicMockEmbeddingProvider
+    import app.services.ingestion as ingestion_module
+    monkeypatch.setattr(projects.ingestion_service, "storage", LocalStorageProvider())
+    monkeypatch.setattr(ingestion_module, "get_embedding_provider", lambda: DeterministicMockEmbeddingProvider())
+    archive = make_zip({"README.md": "# Shared contents\n\nInstall dependencies to run this service."})
+
+    created_ids = []
+    for name in ("Uploaded Project One", "Uploaded Project Two"):
+        response = client.post(
+            "/api/v1/projects/intake",
+            data={"project_name": name},
+            files={"file": ("source.zip", archive, "application/zip")},
+        )
+        assert response.status_code == 201, response.text
+        assert response.json()["indexed_file_count"] == 1
+        created_ids.append(response.json()["project_id"])
+
+    for project_id in created_ids:
+        documents = db_session.query(Document).filter(Document.project_id == project_id).all()
+        assert len(documents) == 1
+        assert documents[0].raw_text.startswith("# Shared contents")
 
 
 def test_project_intake_requires_authentication(unauthed_client):

@@ -282,10 +282,40 @@ def test_remediation_and_change_request_workflow(db_session: Session):
     # Trigger scan
     scan_res = client.post("/api/v1/sentinel/scan", json={"project_id": proj_id})
     assert scan_res.status_code == 200
-    findings = scan_res.json()["detected_findings"]
+    scan_data = scan_res.json()
+    assert scan_data["scan_id"]
+    findings = scan_data["detected_findings"]
     assert len(findings) > 0
 
+    history_res = client.get(f"/api/v1/sentinel/history?project_id={proj_id}")
+    assert history_res.status_code == 200
+    assert history_res.json()[0]["scan_id"] == scan_data["scan_id"]
+    assert history_res.json()[0]["active_findings_total"] == scan_data["active_findings_total"]
+
     target_finding = findings[0]
+
+    # Acknowledging a finding adds a persistent manager note without resolving it.
+    ack_res = client.patch(
+        f"/api/v1/sentinel/risks/{target_finding['id']}",
+        json={
+            "action": "acknowledge",
+            "actor_name": "Security Director Marcus",
+            "notes": "Owner will review this during the weekly handover meeting.",
+        },
+    )
+    assert ack_res.status_code == 200
+    acknowledged = ack_res.json()["risk"]
+    assert acknowledged["is_resolved"] is False
+    assert "Acknowledged by Security Director Marcus" in acknowledged["recommended_action"]
+    acknowledgement_audit = (
+        db_session.query(AuditLog)
+        .filter(
+            AuditLog.entity_id == target_finding["id"],
+            AuditLog.action == "ACKNOWLEDGE_SENTINEL_FINDING",
+        )
+        .first()
+    )
+    assert acknowledgement_audit is not None
 
     # Action 1: Request changes via PATCH /sentinel/risks/{id}
     req_res = client.patch(
@@ -326,6 +356,32 @@ def test_remediation_and_change_request_workflow(db_session: Session):
     )
     assert audit is not None
     assert audit.details["actor_name"] == "Security Director Marcus"
+
+    dismissible = SentinelEvent(
+        id=f"risk-dismiss-{int(utc_now().timestamp())}",
+        project_id=proj_id,
+        project_name=project.name,
+        risk_level="low",
+        category="BROKEN_OR_MISSING_REFERENCE",
+        description="Reference was confirmed obsolete by the owner.",
+        recommended_action="Remove the obsolete reference.",
+        is_resolved=False,
+        detected_at=utc_now(),
+    )
+    db_session.add(dismissible)
+    db_session.commit()
+    dismiss_res = client.patch(
+        f"/api/v1/sentinel/risks/{dismissible.id}",
+        json={"action": "dismiss", "actor_name": "Security Director Marcus", "notes": "Confirmed obsolete."},
+    )
+    assert dismiss_res.status_code == 200
+    assert dismiss_res.json()["risk"]["is_resolved"] is True
+    assert "Dismissed by Security Director Marcus" in dismiss_res.json()["risk"]["recommended_action"]
+    dismiss_audit = db_session.query(AuditLog).filter(
+        AuditLog.entity_id == dismissible.id,
+        AuditLog.action == "DISMISS_SENTINEL_FINDING",
+    ).first()
+    assert dismiss_audit is not None
 
     # Clean up
     db_session.delete(project)

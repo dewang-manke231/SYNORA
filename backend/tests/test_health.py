@@ -34,7 +34,7 @@ def test_handovers_authenticated(client: TestClient):
     assert isinstance(data, list)
 
 
-def test_sentinel_risks():
+def test_sentinel_risks(client: TestClient):
     response = client.get("/api/v1/sentinel/risks")
     assert response.status_code == 200
     data = response.json()
@@ -42,7 +42,7 @@ def test_sentinel_risks():
     assert len(data) >= 1
 
 
-def test_knowledge_nodes():
+def test_knowledge_nodes(client: TestClient):
     response = client.get("/api/v1/knowledge/nodes")
     assert response.status_code == 200
     data = response.json()

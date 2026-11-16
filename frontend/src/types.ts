@@ -192,12 +192,24 @@ export interface SentinelOverview {
 }
 
 export interface SentinelScanResponse {
+  scan_id?: string | null
   message: string
   scanned_handovers_count: number
   new_findings_created: number
   active_findings_total: number
   integrity_score: number
   detected_findings: RiskAlert[]
+}
+
+export interface SentinelScanHistoryItem {
+  scan_id: string
+  project_id: string
+  timestamp: string
+  scanned_handovers_count?: number | null
+  new_findings_created?: number | null
+  active_findings_total?: number | null
+  integrity_score?: number | null
+  active_finding_ids?: string[] | null
 }
 
 export interface SentinelRemediatePayload {
@@ -445,6 +457,7 @@ export interface EmbeddingStatus {
 export interface ManifestInspectionResult {
   stack_type: string
   detected_frameworks: string[]
+  detected_ides?: string[]
   python_version?: string | null
   node_version?: string | null
   manifest_files_found: string[]

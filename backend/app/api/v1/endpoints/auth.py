@@ -134,22 +134,20 @@ def register_user(
     # must be provisioned through an existing trusted administrative process.
     role = "employee"
 
-    # Create or resolve organization
-    org_name = (payload.organization_name or "Default Organization").strip()
-    org_slug = re.sub(r"[^\w\-]", "-", org_name.lower())[:80]
-    org = db.query(Organization).filter(
-        (Organization.slug == org_slug) | (Organization.name == org_name)
-    ).first()
-    if not org:
-        org = Organization(
-            id=generate_uuid("org-"),
-            name=org_name,
-            slug=org_slug,
-            description=f"Workspace organization for {org_name}",
-            created_at=utc_now(),
-        )
-        db.add(org)
-        db.flush()
+    # Self-registration always provisions a private workspace. A caller must
+    # never join an existing tenant merely by supplying its public name/slug.
+    org_name = (payload.organization_name or f"{payload.full_name.strip()}'s Workspace").strip()
+    org_id = generate_uuid("org-")
+    org_slug_base = re.sub(r"[^\w\-]", "-", org_name.lower()).strip("-")[:80] or "workspace"
+    org = Organization(
+        id=org_id,
+        name=org_name,
+        slug=f"{org_slug_base}-{org_id[-8:]}",
+        description=f"Private workspace created for {payload.full_name.strip()}.",
+        created_at=utc_now(),
+    )
+    db.add(org)
+    db.flush()
 
     # Hash password with bcrypt
     hashed_pw = hash_password(payload.password)

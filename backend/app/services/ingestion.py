@@ -270,27 +270,33 @@ class IngestionService:
                 target_project_id = handover.project_id
 
         if not target_project_id:
-            # Fallback to the first available project in system
-            first_project = db.query(Project).first()
-            if first_project:
-                target_project_id = first_project.id
-            else:
-                raise IngestionError("Cannot upload document: No project found to associate with.")
+            raise IngestionError("Cannot upload document: a project or project-linked handover is required.")
 
-        # 4. Check duplicate hash
-        existing_doc = db.query(Document).filter(Document.file_hash == file_hash).first()
+        # 4. Deduplicate only inside the target project and handover scope.
+        # A repository can legitimately contain byte-identical files in separate
+        # projects; cross-project matches must never be linked or treated as skips.
+        existing_doc = db.query(Document).filter(
+            Document.file_hash == file_hash,
+            Document.project_id == target_project_id,
+            Document.handover_id == handover_id,
+        ).first()
         if existing_doc:
-            if existing_doc.handover_id == handover_id:
-                raise DuplicateDocumentError(
-                    f"An identical file '{existing_doc.filename}' has already been uploaded for this handover.",
-                    existing_document_id=existing_doc.id,
-                )
-            elif allow_duplicate_link and handover_id and not existing_doc.handover_id:
-                # Associate existing document with this handover if it wasn't linked
-                existing_doc.handover_id = handover_id
+            raise DuplicateDocumentError(
+                f"An identical file '{existing_doc.filename}' has already been uploaded in this project scope.",
+                existing_document_id=existing_doc.id,
+            )
+        if allow_duplicate_link and handover_id:
+            project_document = db.query(Document).filter(
+                Document.file_hash == file_hash,
+                Document.project_id == target_project_id,
+                Document.handover_id.is_(None),
+            ).first()
+            if project_document:
+                # Reuse an existing project document only within the same project.
+                project_document.handover_id = handover_id
                 db.commit()
-                db.refresh(existing_doc)
-                return existing_doc
+                db.refresh(project_document)
+                return project_document
 
         # 5. Resolve user FK if valid
         user_fk = None

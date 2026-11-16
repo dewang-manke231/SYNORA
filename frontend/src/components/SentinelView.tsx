@@ -1,905 +1,352 @@
-import React, { useState, useEffect, useMemo } from 'react'
-import type {
-  RiskAlert,
-  SentinelOverview,
-} from '../types'
+import React, { useCallback, useEffect, useMemo, useState } from 'react'
+import type { AssigneeUser, HandoverItem, ProjectRecord, RiskAlert, SentinelOverview, SentinelScanResponse, SentinelScanHistoryItem, HealthStatus } from '../types'
 import {
-  ShieldAlert,
-  AlertTriangle,
-  CheckCircle2,
-  RefreshCw,
-  Search,
-  Flame,
-  Check,
-  X,
-  FileText,
-  AlertOctagon,
-  Layers,
-  ShieldCheck,
-  Compass,
-  FileQuestion,
-  HelpCircle,
-  RotateCcw,
+  Activity, AlertTriangle, ArrowUpRight, Check, CheckCircle2, Clock3, Database,
+  ExternalLink, FileText, GitBranch, Link2, Network, RefreshCw, Search,
+  ShieldAlert, ShieldCheck, Siren, Users, X,
 } from 'lucide-react'
 import {
-  fetchSentinelOverview,
-  fetchRisks,
-  triggerSentinelScan,
-  remediateSentinelRisk,
+  assignHandover, fetchEligibleAssignees, fetchHandovers, fetchHealth, fetchProjects, fetchSentinelScanHistory,
+  fetchRisks, fetchSentinelOverview, remediateSentinelRisk, triggerSentinelScan,
 } from '../services/api'
 
-interface SentinelViewProps {
-  risks?: RiskAlert[]
-  projectId?: string
-}
+type ScanState = 'standby' | 'initializing' | 'scanning' | 'analyzing' | 'generating_report' | 'completed' | 'partial' | 'failed'
+const stages: Array<{ key: ScanState; label: string }> = [
+  { key: 'initializing', label: 'Initializing' }, { key: 'scanning', label: 'Scanning' },
+  { key: 'analyzing', label: 'Analyzing evidence' }, { key: 'generating_report', label: 'Building report' },
+]
+const wait = (ms: number) => new Promise((resolve) => window.setTimeout(resolve, ms))
+const newSessionId = () => globalThis.crypto?.randomUUID?.() || `scan-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+const findingStatus = (finding: RiskAlert) => finding.is_resolved ? 'Resolved' : finding.recommended_action.includes('[Acknowledged by') ? 'Acknowledged' : finding.recommended_action.includes('[Changes Requested by') ? 'Changes requested' : finding.risk_level
 
-export const SentinelView: React.FC<SentinelViewProps> = ({ projectId }) => {
+interface SentinelViewProps { risks?: RiskAlert[]; projectId?: string; currentUserName?: string; canManage?: boolean }
+
+export const SentinelView: React.FC<SentinelViewProps> = ({ projectId, currentUserName = 'Manager', canManage = false }) => {
+  const [projects, setProjects] = useState<ProjectRecord[]>([])
+  const [sourceHandovers, setSourceHandovers] = useState<HandoverItem[]>([])
+  const [projectHandovers, setProjectHandovers] = useState<HandoverItem[]>([])
+  const [selectedProject, setSelectedProject] = useState(projectId || '')
+  const [scanState, setScanState] = useState<ScanState>('standby')
+  const [scanSessionId, setScanSessionId] = useState<string | null>(null)
+  const [scanStartedAt, setScanStartedAt] = useState<string | null>(null)
+  const [scanResponse, setScanResponse] = useState<SentinelScanResponse | null>(null)
   const [overview, setOverview] = useState<SentinelOverview | null>(null)
   const [findings, setFindings] = useState<RiskAlert[]>([])
-  const [loading, setLoading] = useState(true)
-  const [scanning, setScanning] = useState(false)
-  const [scanningProjectId, setScanningProjectId] = useState<string | null>(null)
+  const [findingsComplete, setFindingsComplete] = useState(false)
+  const [scanHistory, setScanHistory] = useState<SentinelScanHistoryItem[]>([])
+  const [health, setHealth] = useState<HealthStatus | null>(null)
+  const [sourceLoading, setSourceLoading] = useState(true)
+  const [sourceDataAvailable, setSourceDataAvailable] = useState(true)
   const [error, setError] = useState<string | null>(null)
+  const [partialMessage, setPartialMessage] = useState<string | null>(null)
   const [successMessage, setSuccessMessage] = useState<string | null>(null)
 
-  // Filters
-  const [selectedProject, setSelectedProject] = useState<string>('all')
-  const [selectedSeverity, setSelectedSeverity] = useState<string>('all')
-  const [selectedCategory, setSelectedCategory] = useState<string>('all')
+  const [selectedSeverity, setSelectedSeverity] = useState('all')
+  const [selectedCategory, setSelectedCategory] = useState('all')
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'resolved'>('active')
-  const [searchQuery, setSearchQuery] = useState<string>('')
+  const [searchQuery, setSearchQuery] = useState('')
 
-  // Action Modal State
-  const [actionFinding, setActionFinding] = useState<RiskAlert | null>(null)
-  const [actionType, setActionType] = useState<'resolve' | 'request_changes'>('resolve')
-  const [managerName, setManagerName] = useState('Sarah Connor (Engineering Director)')
-  const [managerNotes, setManagerNotes] = useState('')
-  const [submittingAction, setSubmittingAction] = useState(false)
-
-  // Formula Inspector Modal
-  const [showFormulaModal, setShowFormulaModal] = useState(false)
-
-  // Load initial Sentinel data
-  const loadSentinelData = async () => {
-    setLoading(true)
-    setError(null)
-    try {
-      const [overviewData, findingsData] = await Promise.all([
-        fetchSentinelOverview(),
-        fetchRisks(),
-      ])
-      setOverview(overviewData)
-      setFindings(findingsData)
-    } catch (err: any) {
-      console.error('Failed to load Sentinel intelligence', err)
-      setError(err.message || 'Failed to load Sentinel integrity metrics.')
-    } finally {
-      setLoading(false)
-    }
-  }
+  const [detailFinding, setDetailFinding] = useState<RiskAlert | null>(null)
+  const [assignees, setAssignees] = useState<AssigneeUser[]>([])
+  const [selectedHandoverId, setSelectedHandoverId] = useState('')
+  const [selectedAssigneeId, setSelectedAssigneeId] = useState('')
+  const [assigning, setAssigning] = useState(false)
+  const [resolving, setResolving] = useState(false)
+  const [resolutionNotes, setResolutionNotes] = useState('')
 
   useEffect(() => {
-    loadSentinelData()
+    let mounted = true
+    Promise.allSettled([fetchProjects(), fetchHandovers()]).then(([projectResult, handoverResult]) => {
+      if (!mounted) return
+      if (projectResult.status === 'fulfilled') setProjects(projectResult.value)
+      else setError(projectResult.reason instanceof Error ? projectResult.reason.message : 'Projects could not be loaded.')
+      if (handoverResult.status === 'fulfilled') setSourceHandovers(handoverResult.value)
+      else setSourceDataAvailable(false)
+      setSourceLoading(false)
+    })
+    return () => { mounted = false }
   }, [])
 
-  useEffect(() => {
-    if (projectId) setSelectedProject(projectId)
-  }, [projectId])
+  const selectedProjectRecord = projects.find((project) => project.id === selectedProject)
+  const selectedProjectName = selectedProjectRecord?.name || scanResponse?.detected_findings[0]?.project_name || 'Selected project'
+  const selectedSourceHandovers = sourceHandovers.filter((handover) => handover.project_id === selectedProject)
+  const repositoryCount = selectedSourceHandovers.reduce((count, handover) => count + (handover.repository_links?.length || 0), 0) + (selectedProjectRecord?.repository_url ? 1 : 0)
+  const documentLinkCount = selectedSourceHandovers.reduce((count, handover) => count + (handover.documentation_links?.length || 0), 0)
 
-  // Auto-dismiss notifications after 5s
-  useEffect(() => {
-    if (successMessage) {
-      const timer = setTimeout(() => setSuccessMessage(null), 5000)
-      return () => clearTimeout(timer)
-    }
-  }, [successMessage])
-
-  // Trigger continuous Sentinel scan
-  const handleScan = async (projectId?: string) => {
-    if (projectId) {
-      setScanningProjectId(projectId)
-    } else {
-      setScanning(true)
-    }
+  const resetProjectScan = (id: string) => {
+    setSelectedProject(id)
+    setScanState('standby')
+    setScanSessionId(null)
+    setScanStartedAt(null)
+    setScanResponse(null)
+    setOverview(null)
+    setFindings([])
+    setFindingsComplete(false)
+    setProjectHandovers([])
+    setScanHistory([])
+    setHealth(null)
     setError(null)
-    try {
-      const result = await triggerSentinelScan({
-        project_id: projectId,
-        actor_name: 'Sentinel Continuous Integrity Observer',
-      })
-      setSuccessMessage(
-        result.message || `Sentinel scan complete. Active integrity score: ${result.integrity_score}%`
-      )
-      await loadSentinelData()
-    } catch (err: any) {
-      console.error('Scan failed', err)
-      setError(err.message || 'Sentinel integrity scan failed.')
-    } finally {
-      setScanning(false)
-      setScanningProjectId(null)
-    }
+    setPartialMessage(null)
+    setSuccessMessage(null)
   }
 
-  // Handle remediation / change request submission
-  const handleConfirmAction = async (e: React.FormEvent) => {
-    e.preventDefault()
-    if (!actionFinding) return
+  const runSentinel = useCallback(async () => {
+    if (!selectedProject || ['initializing', 'scanning', 'analyzing', 'generating_report'].includes(scanState)) return
+    const sessionId = newSessionId()
+    const startedAt = new Date().toISOString()
+    setScanSessionId(sessionId)
+    setScanStartedAt(startedAt)
+    setScanState('initializing')
+    setScanResponse(null)
+    setOverview(null)
+    setFindings([])
+    setFindingsComplete(false)
+    setHealth(null)
+    setProjectHandovers([])
+    setError(null)
+    setPartialMessage(null)
+    setSuccessMessage(null)
 
-    setSubmittingAction(true)
     try {
-      const res = await remediateSentinelRisk(actionFinding.id, {
-        action: actionType,
-        actor_name: managerName,
-        notes: managerNotes || (actionType === 'resolve' ? 'Verified in production.' : 'Handover revisions required.'),
-      })
+      const historyBeforeScan = await fetchSentinelScanHistory(selectedProject).catch(() => [])
+      setScanHistory(historyBeforeScan)
+      const request = triggerSentinelScan({ project_id: selectedProject, actor_name: currentUserName })
+      await wait(420)
+      setScanState('scanning')
+      const response = await request
+      if (response.scan_id) setScanSessionId(response.scan_id)
+      setScanResponse(response)
+      setFindings(response.detected_findings || [])
+      setScanState('analyzing')
 
-      setSuccessMessage(res.message || 'Finding updated successfully.')
-      setActionFinding(null)
-      setManagerNotes('')
-      await loadSentinelData()
-    } catch (err: any) {
-      console.error('Action failed', err)
-      setError(err.message || 'Failed to update finding.')
-    } finally {
-      setSubmittingAction(false)
-    }
-  }
+      const [overviewResult, risksResult, handoversResult, healthResult, historyResult] = await Promise.allSettled([
+        fetchSentinelOverview(selectedProject), fetchRisks({ project_id: selectedProject }), fetchHandovers(), fetchHealth(), fetchSentinelScanHistory(selectedProject),
+      ])
+      const incomplete: string[] = []
+      if (overviewResult.status === 'fulfilled') setOverview(overviewResult.value)
+      else incomplete.push('project health')
+      if (risksResult.status === 'fulfilled') { setFindings(risksResult.value); setFindingsComplete(true) }
+      else { setFindingsComplete(false); incomplete.push('full findings list') }
+      if (handoversResult.status === 'fulfilled') { setProjectHandovers(handoversResult.value.filter((handover) => handover.project_id === selectedProject)); setSourceDataAvailable(true) }
+      else incomplete.push('handover activity and ownership')
+      if (healthResult.status === 'fulfilled') setHealth(healthResult.value)
+      else incomplete.push('system health')
+      if (historyResult.status === 'fulfilled') setScanHistory(historyResult.value)
+      else incomplete.push('scan history')
 
-  // Filtered findings list
-  const filteredFindings = useMemo(() => {
-    return findings.filter((f) => {
-      if (selectedProject !== 'all' && f.project_id !== selectedProject) return false
-      if (selectedSeverity !== 'all' && f.risk_level.toLowerCase() !== selectedSeverity.toLowerCase()) return false
-      if (selectedCategory !== 'all' && f.category !== selectedCategory) return false
-      if (statusFilter === 'active' && f.is_resolved) return false
-      if (statusFilter === 'resolved' && !f.is_resolved) return false
-      if (searchQuery.trim()) {
-        const q = searchQuery.toLowerCase()
-        const matchProject = (f.project_name || '').toLowerCase().includes(q)
-        const matchCategory = (f.category || '').toLowerCase().includes(q)
-        const matchDesc = (f.description || '').toLowerCase().includes(q)
-        const matchRec = (f.recommended_action || '').toLowerCase().includes(q)
-        if (!matchProject && !matchCategory && !matchDesc && !matchRec) return false
+      setScanState('generating_report')
+      await wait(360)
+      if (incomplete.length) {
+        setPartialMessage(`Scan completed. Some report sections could not load: ${incomplete.join(', ')}.`)
+        setScanState('partial')
+      } else {
+        setSuccessMessage(response.message)
+        setScanState('completed')
       }
-      return true
+    } catch (scanError) {
+      setError(scanError instanceof Error ? scanError.message : 'Sentinel could not complete this scan.')
+      setScanState('failed')
+    }
+  }, [selectedProject, scanState, currentUserName])
+
+  const openFinding = async (finding: RiskAlert) => {
+    setDetailFinding(finding)
+    setResolutionNotes('')
+    setSelectedHandoverId(projectHandovers[0]?.id || '')
+    if (!canManage) return
+    try {
+      const eligible = await fetchEligibleAssignees()
+      setAssignees(eligible)
+      setSelectedAssigneeId(eligible[0]?.id || '')
+    } catch {
+      setAssignees([])
+      setSelectedAssigneeId('')
+    }
+  }
+
+  const handleAssign = async () => {
+    if (!canManage || !selectedHandoverId || !selectedAssigneeId) return
+    setAssigning(true)
+    try {
+      const updated = await assignHandover(selectedHandoverId, selectedAssigneeId, detailFinding ? `Sentinel finding: ${detailFinding.category}` : undefined)
+      setProjectHandovers((current) => current.map((handover) => handover.id === updated.id ? updated : handover))
+      setSuccessMessage(`Handover assigned to ${updated.assigned_to_name || 'the selected employee'}.`)
+    } catch (assignmentError) {
+      setError(assignmentError instanceof Error ? assignmentError.message : 'Could not assign the related handover.')
+    } finally {
+      setAssigning(false)
+    }
+  }
+
+  const handleFindingAction = async (action: 'acknowledge' | 'resolve' | 'dismiss' | 'request_changes') => {
+    if (!canManage || !detailFinding) return
+    setResolving(true)
+    try {
+      const notes = resolutionNotes.trim() || (action === 'dismiss' ? 'Dismissed by manager after review.' : action === 'acknowledge' ? 'Acknowledged by manager for follow-up.' : action === 'request_changes' ? 'Handover changes requested by manager.' : 'Finding verified and resolved by manager.')
+      const result = await remediateSentinelRisk(detailFinding.id, { action, actor_name: currentUserName, notes })
+      setFindings((current) => current.map((finding) => finding.id === result.risk.id ? result.risk : finding))
+      setOverview((current) => current ? {
+        ...current,
+        average_integrity_score: result.updated_integrity_score,
+        projects: current.projects.map((project) => project.project_id !== selectedProject ? project : {
+          ...project,
+          integrity_score: result.updated_integrity_score,
+          grade: result.updated_integrity_score >= 85 ? 'A' : result.updated_integrity_score >= 70 ? 'B' : result.updated_integrity_score >= 50 ? 'C' : result.updated_integrity_score >= 30 ? 'D' : 'F',
+          active_findings_count: result.risk.is_resolved ? Math.max(0, project.active_findings_count - 1) : project.active_findings_count,
+          critical_count: result.risk.is_resolved && result.risk.risk_level === 'critical' ? Math.max(0, project.critical_count - 1) : project.critical_count,
+          high_count: result.risk.is_resolved && result.risk.risk_level === 'high' ? Math.max(0, project.high_count - 1) : project.high_count,
+        }),
+      } : current)
+      setDetailFinding(result.risk)
+      setSuccessMessage(result.message)
+      setResolutionNotes('')
+    } catch (actionError) {
+      setError(actionError instanceof Error ? actionError.message : 'Could not update the finding.')
+    } finally {
+      setResolving(false)
+    }
+  }
+
+  const completion = useMemo(() => {
+    const completed = projectHandovers.reduce((total, handover) => total + (handover.completed_tasks?.length || 0), 0)
+    const pending = projectHandovers.reduce((total, handover) => total + (handover.pending_tasks?.length || 0), 0)
+    const total = completed + pending
+    return { completed, pending, total, percentage: total ? Math.round(completed / total * 100) : null }
+  }, [projectHandovers])
+  const projectDetail = overview?.projects.find((project) => project.project_id === selectedProject)
+  const severityCounts = useMemo(() => findings.reduce((counts, finding) => {
+    const severity = finding.risk_level.toLowerCase()
+    if (severity in counts) counts[severity as keyof typeof counts] += 1
+    return counts
+  }, { critical: 0, high: 0, medium: 0, low: 0 }), [findings])
+  const activeFindings = findings.filter((finding) => !finding.is_resolved)
+  const knowledgeGaps = findings.filter((finding) => /MISSING|INCOMPLETE|BROKEN|UNSUPPORTED/i.test(finding.category))
+  const importantLinks = useMemo(() => {
+    const links: Array<{ url: string; label: string; type: 'Repository' | 'Documentation'; source: string }> = []
+    const add = (value: string | null | undefined, type: 'Repository' | 'Documentation', source: string) => {
+      if (!value) return
+      try {
+        const url = new URL(value)
+        if (!['http:', 'https:'].includes(url.protocol) || links.some((item) => item.url === url.toString())) return
+        links.push({ url: url.toString(), label: url.hostname + url.pathname, type, source })
+      } catch { /* Ignore malformed or non-URL references. */ }
+    }
+    add(selectedProjectRecord?.repository_url, 'Repository', 'Project record')
+    projectHandovers.forEach((handover) => {
+      handover.repository_links?.forEach((link) => add(link, 'Repository', handover.employee_name))
+      handover.documentation_links?.forEach((link) => add(link, 'Documentation', handover.employee_name))
     })
-  }, [findings, selectedProject, selectedSeverity, selectedCategory, statusFilter, searchQuery])
+    return links
+  }, [selectedProjectRecord, projectHandovers])
+  const filteredFindings = useMemo(() => findings.filter((finding) => {
+    if (selectedSeverity !== 'all' && finding.risk_level.toLowerCase() !== selectedSeverity) return false
+    if (selectedCategory !== 'all' && finding.category !== selectedCategory) return false
+    if (statusFilter === 'active' && finding.is_resolved) return false
+    if (statusFilter === 'resolved' && !finding.is_resolved) return false
+    const query = searchQuery.trim().toLowerCase()
+    return !query || [finding.project_name, finding.category, finding.description, finding.recommended_action, finding.evidence_source || ''].some((value) => value.toLowerCase().includes(query))
+  }), [findings, selectedSeverity, selectedCategory, statusFilter, searchQuery])
 
-  // Grade color utility
-  const getGradeColor = (grade: string) => {
-    switch (grade) {
-      case 'A':
-        return '#10b981'
-      case 'B':
-        return '#3b82f6'
-      case 'C':
-        return '#f59e0b'
-      case 'D':
-        return '#f97316'
-      default:
-        return '#ef4444'
-    }
-  }
+  const previousScan = scanHistory.find((session) => session.scan_id !== scanResponse?.scan_id) || null
+  const comparison = useMemo(() => {
+    if (!findingsComplete || !previousScan?.active_finding_ids) return null
+    const previousActive = new Set(previousScan.active_finding_ids)
+    const currentActive = findings.filter((finding) => !finding.is_resolved)
+    const currentById = new Map(findings.map((finding) => [finding.id, finding]))
+    const newFindings = currentActive.filter((finding) => !previousActive.has(finding.id))
+    const recurringFindings = currentActive.filter((finding) => previousActive.has(finding.id))
+    const resolvedFindings = [...previousActive].filter((id) => currentById.get(id)?.is_resolved)
+    const removedFromCurrent = [...previousActive].filter((id) => !currentById.has(id))
+    return { newFindings, recurringFindings, resolvedFindings, removedFromCurrent }
+  }, [previousScan, findings, findingsComplete])
 
-  // Severity styling
-  const getSeverityBadgeClass = (severity: string) => {
-    switch (severity.toLowerCase()) {
-      case 'critical':
-        return 'badge-critical'
-      case 'high':
-        return 'badge-high'
-      case 'medium':
-        return 'badge-medium'
-      default:
-        return 'badge-low'
-    }
-  }
-
-  // Finding Type badge
-  const getFindingTypePill = (finding: RiskAlert) => {
-    const type = finding.finding_type || (
-      finding.category.includes('CONTRADICTORY')
-        ? 'suspected_inconsistency'
-        : finding.category.includes('UNSUPPORTED') || finding.category.includes('MISSING')
-        ? 'unverified_claim'
-        : 'verified_fact'
-    )
-
-    if (type === 'verified_fact') {
-      return (
-        <span className="px-2 py-0.5 rounded text-[11px] font-mono font-medium bg-emerald-950/70 text-emerald-400 border border-emerald-800/50 flex items-center gap-1">
-          <ShieldCheck size={11} /> Verified Fact
-        </span>
-      )
-    }
-    if (type === 'unverified_claim') {
-      return (
-        <span className="px-2 py-0.5 rounded text-[11px] font-mono font-medium bg-amber-950/70 text-amber-400 border border-amber-800/50 flex items-center gap-1">
-          <FileQuestion size={11} /> Unverified Claim
-        </span>
-      )
-    }
-    return (
-      <span className="px-2 py-0.5 rounded text-[11px] font-mono font-medium bg-red-950/70 text-red-400 border border-red-800/50 flex items-center gap-1">
-        <AlertTriangle size={11} /> Suspected Inconsistency
-      </span>
-    )
-  }
+  const resultsVisible = scanState === 'completed' || scanState === 'partial'
+  const isRunning = ['initializing', 'scanning', 'analyzing', 'generating_report'].includes(scanState)
+  const activeStageIndex = stages.findIndex((stage) => stage.key === scanState)
 
   return (
-    <div className="section-container">
-      {/* Hero Header */}
-      <div className="hero-banner">
-        <div className="hero-content">
-          <div className="flex items-center gap-2 mb-2">
-            <span className="hero-badge flex items-center gap-1.5">
-              <ShieldAlert size={14} className="text-red-400" />
-              Module 7: Continuous Handover Integrity & SPOF Observer
-            </span>
-            <span className="px-2 py-0.5 rounded text-xs font-mono font-semibold bg-indigo-950/60 text-indigo-400 border border-indigo-800/40">
-              Evidence-Driven Verification
-            </span>
-          </div>
-
-          <h2 className="hero-title">Synora Sentinel</h2>
-          <p className="hero-desc">
-            Autonomous verification engine that detects unsupported completion claims, contradictory deliverable states,
-            missing environment setup runbooks, broken technical references, and single maintainer concentration (Bus Factor $\le 1.0$).
-            Ensures leaving employee dossiers are factually grounded before manager sign-off.
-          </p>
-
-          <div className="hero-actions">
-            <button
-              className="primary-btn flex items-center gap-2"
-              onClick={() => handleScan()}
-              disabled={scanning}
-            >
-              <RefreshCw size={16} className={scanning ? 'animate-spin' : ''} />
-              <span>{scanning ? 'Running Sentinel Inspection...' : 'Trigger Integrity Scan'}</span>
-            </button>
-
-            <button
-              className="secondary-btn flex items-center gap-2"
-              onClick={() => setShowFormulaModal(true)}
-            >
-              <HelpCircle size={16} />
-              <span>Integrity Scoring Rules</span>
-            </button>
-          </div>
-        </div>
-      </div>
-
-      {/* Notifications */}
-      {error && (
-        <div className="p-4 mb-6 rounded-lg bg-red-950/60 border border-red-800 text-red-200 flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <AlertOctagon size={18} className="text-red-400 shrink-0" />
-            <span className="text-sm">{error}</span>
-          </div>
-          <button onClick={() => setError(null)} className="text-red-400 hover:text-red-300">
-            <X size={16} />
-          </button>
-        </div>
-      )}
-
-      {successMessage && (
-        <div className="p-4 mb-6 rounded-lg bg-emerald-950/60 border border-emerald-800 text-emerald-200 flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <CheckCircle2 size={18} className="text-emerald-400 shrink-0" />
-            <span className="text-sm">{successMessage}</span>
-          </div>
-          <button onClick={() => setSuccessMessage(null)} className="text-emerald-400 hover:text-emerald-300">
-            <X size={16} />
-          </button>
-        </div>
-      )}
-
-      {/* Top Stat Tiles */}
-      <div className="stats-grid mb-6">
-        <div className="stat-card">
-          <div className="stat-header">
-            <span className="stat-label">Platform Integrity Score</span>
-            <div className="stat-icon-wrapper bg-indigo">
-              <ShieldCheck size={20} />
-            </div>
-          </div>
-          <div className="flex items-baseline gap-3">
-            <div className="stat-value text-3xl font-bold font-mono">
-              {overview ? `${overview.average_integrity_score}%` : '--'}
-            </div>
-            {overview && (
-              <span
-                className="px-2 py-0.5 rounded text-xs font-bold font-mono border"
-                style={{
-                  color: getGradeColor(overview.overall_grade),
-                  borderColor: getGradeColor(overview.overall_grade),
-                  backgroundColor: `${getGradeColor(overview.overall_grade)}15`,
-                }}
-              >
-                Grade {overview.overall_grade}
-              </span>
-            )}
-          </div>
-          <div className="stat-footer">
-            <span className="stat-sub">Across {overview?.projects.length || 0} production repositories</span>
-          </div>
-        </div>
-
-        <div className="stat-card">
-          <div className="stat-header">
-            <span className="stat-label">Critical Findings</span>
-            <div className="stat-icon-wrapper bg-red">
-              <Flame size={20} />
-            </div>
-          </div>
-          <div className="stat-value text-3xl font-bold text-red-400 font-mono">
-            {overview?.critical_findings ?? 0}
-          </div>
-          <div className="stat-footer">
-            <span className="stat-sub text-red-400">Contradictions or missing documentation</span>
-          </div>
-        </div>
-
-        <div className="stat-card">
-          <div className="stat-header">
-            <span className="stat-label">High Severity Warnings</span>
-            <div className="stat-icon-wrapper bg-amber">
-              <AlertTriangle size={20} />
-            </div>
-          </div>
-          <div className="stat-value text-3xl font-bold text-amber-400 font-mono">
-            {overview?.high_findings ?? 0}
-          </div>
-          <div className="stat-footer">
-            <span className="stat-sub text-amber-400">Unsupported task completion claims</span>
-          </div>
-        </div>
-
-        <div className="stat-card">
-          <div className="stat-header">
-            <span className="stat-label">Verified Citations</span>
-            <div className="stat-icon-wrapper bg-emerald">
-              <CheckCircle2 size={20} />
-            </div>
-          </div>
-          <div className="stat-value text-3xl font-bold text-emerald-400 font-mono">
-            {overview?.verified_items_count ?? 0}
-          </div>
-          <div className="stat-footer">
-            <span className="stat-sub text-emerald-400">Corroborated by uploaded docs</span>
-          </div>
-        </div>
-      </div>
-
-      {/* Project Integrity Matrix */}
-      <div className="content-card mb-8">
-        <div className="card-header flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <Layers size={18} className="text-red-400" />
-            <h3 className="card-title text-base font-semibold">Repository Handover Integrity & Bus Factor</h3>
-          </div>
-          <span className="text-xs text-slate-400">Continuous Observer Active</span>
-        </div>
-
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-4 p-5">
-          {overview?.projects.map((prj) => {
-            const isScanningThis = scanningProjectId === prj.project_id
-            const gradeColor = getGradeColor(prj.grade)
-
-            return (
-              <div
-                key={prj.project_id}
-                className="p-4 rounded-xl border border-slate-800 bg-slate-900/60 hover:border-slate-700 transition flex flex-col justify-between"
-              >
-                <div>
-                  <div className="flex items-start justify-between mb-3">
-                    <div>
-                      <h4 className="font-semibold text-slate-100 text-sm">{prj.project_name}</h4>
-                      <span className="text-xs text-slate-400 font-mono">
-                        {prj.handovers_count} Handover(s) on record
-                      </span>
-                    </div>
-                    <span
-                      className="px-2 py-0.5 rounded text-xs font-bold font-mono border"
-                      style={{
-                        color: gradeColor,
-                        borderColor: gradeColor,
-                        backgroundColor: `${gradeColor}15`,
-                      }}
-                    >
-                      Grade {prj.grade}
-                    </span>
-                  </div>
-
-                  {/* Integrity Meter */}
-                  <div className="mb-3">
-                    <div className="flex justify-between text-xs mb-1">
-                      <span className="text-slate-400">Handover Integrity</span>
-                      <span className="font-mono font-bold text-slate-200">
-                        {prj.integrity_score}%
-                      </span>
-                    </div>
-                    <div className="w-full bg-slate-800 h-2 rounded-full overflow-hidden">
-                      <div
-                        className="h-full transition-all duration-500 rounded-full"
-                        style={{
-                          width: `${Math.max(4, prj.integrity_score)}%`,
-                          backgroundColor: gradeColor,
-                        }}
-                      />
-                    </div>
-                  </div>
-
-                  {/* Metrics */}
-                  <div className="grid grid-cols-2 gap-2 text-xs mb-4">
-                    <div className="p-2 rounded bg-slate-950/50 border border-slate-800/80">
-                      <span className="text-slate-400 block text-[11px]">Bus Factor</span>
-                      <span
-                        className={`font-mono font-bold ${
-                          prj.bus_factor <= 1.0 ? 'text-red-400' : 'text-emerald-400'
-                        }`}
-                      >
-                        {prj.bus_factor.toFixed(1)} {prj.bus_factor <= 1.0 && '⚠️ SPOF'}
-                      </span>
-                    </div>
-                    <div className="p-2 rounded bg-slate-950/50 border border-slate-800/80">
-                      <span className="text-slate-400 block text-[11px]">Open Findings</span>
-                      <span
-                        className={`font-mono font-bold ${
-                          prj.active_findings_count > 0 ? 'text-amber-400' : 'text-slate-400'
-                        }`}
-                      >
-                        {prj.active_findings_count} ({prj.critical_count} crit)
-                      </span>
-                    </div>
-                  </div>
-                </div>
-
-                <div className="pt-3 border-t border-slate-800/80">
-                  <button
-                    className="w-full text-xs py-1.5 px-2 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 transition font-medium flex items-center justify-center gap-1.5"
-                    onClick={() => handleScan(prj.project_id)}
-                    disabled={isScanningThis}
-                  >
-                    <RefreshCw size={12} className={isScanningThis ? 'animate-spin' : ''} />
-                    <span>{isScanningThis ? 'Inspecting...' : 'Audit Handover Integrity'}</span>
-                  </button>
-                </div>
-              </div>
-            )
-          })}
-        </div>
-      </div>
-
-      {/* Filter & Search Toolbar */}
-      <div className="content-card mb-6">
-        <div className="p-4 flex flex-wrap items-center justify-between gap-4">
-          <div className="flex flex-wrap items-center gap-3">
-            {/* Search */}
-            <div className="relative min-w-[220px]">
-              <Search size={14} className="absolute left-3 top-3 text-slate-400" />
-              <input
-                type="text"
-                className="w-full pl-9 pr-3 py-1.5 text-xs rounded-lg bg-slate-900 border border-slate-700 text-slate-100 placeholder-slate-400 focus:outline-none focus:border-red-500"
-                placeholder="Search findings, deliverables, or authors..."
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-              />
-            </div>
-
-            {/* Project Filter */}
-            <select
-              className="py-1.5 px-3 text-xs rounded-lg bg-slate-900 border border-slate-700 text-slate-200 focus:outline-none focus:border-red-500"
-              value={selectedProject}
-              onChange={(e) => setSelectedProject(e.target.value)}
-            >
-              <option value="all">All Projects</option>
-              {overview?.projects.map((p) => (
-                <option key={p.project_id} value={p.project_id}>
-                  {p.project_name}
-                </option>
-              ))}
-            </select>
-
-            {/* Severity Filter */}
-            <select
-              className="py-1.5 px-3 text-xs rounded-lg bg-slate-900 border border-slate-700 text-slate-200 focus:outline-none focus:border-red-500"
-              value={selectedSeverity}
-              onChange={(e) => setSelectedSeverity(e.target.value)}
-            >
-              <option value="all">All Severities</option>
-              <option value="critical">Critical</option>
-              <option value="high">High</option>
-              <option value="medium">Medium</option>
-              <option value="low">Low</option>
-            </select>
-
-            {/* Category Filter */}
-            <select
-              className="py-1.5 px-3 text-xs rounded-lg bg-slate-900 border border-slate-700 text-slate-200 focus:outline-none focus:border-red-500"
-              value={selectedCategory}
-              onChange={(e) => setSelectedCategory(e.target.value)}
-            >
-              <option value="all">All Finding Categories</option>
-              <option value="MISSING_DOCUMENTATION">Missing Documentation</option>
-              <option value="INCOMPLETE_HANDOVER_SECTION">Incomplete Sections</option>
-              <option value="BROKEN_OR_MISSING_REFERENCE">Broken References</option>
-              <option value="UNSUPPORTED_COMPLETION_CLAIM">Unsupported Claims</option>
-              <option value="CONTRADICTORY_HANDOVER_INFO">Contradictory Information</option>
-              <option value="MISSING_ENVIRONMENT_SETUP">Missing Environment Setup</option>
-              <option value="SPOF_RISK">Single Point of Failure (SPOF)</option>
-            </select>
-          </div>
-
-          {/* Status Tabs */}
-          <div className="flex items-center gap-1 bg-slate-900 p-1 rounded-lg border border-slate-800">
-            <button
-              className={`px-3 py-1 text-xs font-medium rounded-md transition ${
-                statusFilter === 'active'
-                  ? 'bg-red-600 text-white'
-                  : 'text-slate-400 hover:text-slate-200'
-              }`}
-              onClick={() => setStatusFilter('active')}
-            >
-              Active ({findings.filter((f) => !f.is_resolved).length})
-            </button>
-            <button
-              className={`px-3 py-1 text-xs font-medium rounded-md transition ${
-                statusFilter === 'resolved'
-                  ? 'bg-red-600 text-white'
-                  : 'text-slate-400 hover:text-slate-200'
-              }`}
-              onClick={() => setStatusFilter('resolved')}
-            >
-              Resolved ({findings.filter((f) => f.is_resolved).length})
-            </button>
-            <button
-              className={`px-3 py-1 text-xs font-medium rounded-md transition ${
-                statusFilter === 'all'
-                  ? 'bg-red-600 text-white'
-                  : 'text-slate-400 hover:text-slate-200'
-              }`}
-              onClick={() => setStatusFilter('all')}
-            >
-              All ({findings.length})
-            </button>
-          </div>
-        </div>
-      </div>
-
-      {/* Findings Stream */}
-      <div className="space-y-4">
-        {loading ? (
-          <div className="text-center py-12 text-slate-400">
-            <RefreshCw size={24} className="animate-spin mx-auto mb-2 text-red-400" />
-            <p className="text-sm">Auditing handover dossiers against institutional records...</p>
-          </div>
-        ) : filteredFindings.length === 0 ? (
-          <div className="text-center py-12 bg-slate-900/40 rounded-xl border border-slate-800 text-slate-400">
-            <CheckCircle2 size={32} className="mx-auto mb-2 text-emerald-400" />
-            <h4 className="text-slate-200 font-semibold mb-1">Zero Integrity Anomalies Found</h4>
-            <p className="text-xs">
-              All scanned handover dossiers in this filter scope are backed by verified documentation and valid environment instructions.
-            </p>
-          </div>
-        ) : (
-          filteredFindings.map((finding) => {
-            const isResolved = finding.is_resolved
-
-            return (
-              <div
-                key={finding.id}
-                className={`p-5 rounded-xl border transition-all ${
-                  isResolved
-                    ? 'bg-slate-900/30 border-slate-800/60 opacity-80'
-                    : 'bg-slate-900/70 border-slate-800 hover:border-slate-700 shadow-sm'
-                }`}
-              >
-                <div className="flex flex-col md:flex-row md:items-start justify-between gap-4">
-                  <div className="flex-1">
-                    {/* Header Badges */}
-                    <div className="flex flex-wrap items-center gap-2 mb-2">
-                      <span className={`px-2 py-0.5 rounded text-[11px] font-bold uppercase tracking-wider font-mono ${getSeverityBadgeClass(finding.risk_level)}`}>
-                        {finding.risk_level}
-                      </span>
-
-                      {getFindingTypePill(finding)}
-
-                      <span className="px-2 py-0.5 rounded text-[11px] font-mono font-medium bg-slate-800 text-slate-300 border border-slate-700">
-                        {finding.category.replace(/_/g, ' ')}
-                      </span>
-
-                      <span className="px-2 py-0.5 rounded text-[11px] font-medium bg-red-950/60 text-red-300 border border-red-800/40">
-                        {finding.project_name}
-                      </span>
-
-                      {isResolved ? (
-                        <span className="px-2 py-0.5 rounded text-[11px] font-medium bg-emerald-950/80 text-emerald-400 border border-emerald-800/60 flex items-center gap-1">
-                          <Check size={12} /> Resolved
-                        </span>
-                      ) : (
-                        <span className="px-2 py-0.5 rounded text-[11px] font-medium bg-amber-950/60 text-amber-400 border border-amber-800/40">
-                          Active Finding
-                        </span>
-                      )}
-                    </div>
-
-                    {/* Grounded Finding Description */}
-                    <div className="p-3.5 rounded-lg bg-slate-950/70 border border-slate-800/80 mb-3 text-xs text-slate-200 leading-relaxed">
-                      <div className="text-[11px] uppercase tracking-wider font-semibold text-slate-400 mb-1 flex items-center gap-1.5">
-                        <FileText size={12} className="text-slate-400" />
-                        Grounded Sentinel Audit Finding:
-                      </div>
-                      <p>{finding.description}</p>
-                    </div>
-
-                    {/* Prescribed Remediation */}
-                    {finding.recommended_action && (
-                      <div className="p-3.5 rounded-lg bg-red-950/20 border border-red-900/40 text-xs text-red-200">
-                        <div className="text-[11px] uppercase tracking-wider font-semibold text-red-400 mb-1 flex items-center gap-1.5">
-                          <Compass size={12} className="text-red-400" />
-                          Prescribed Remediation Action:
-                        </div>
-                        <p className="whitespace-pre-line">{finding.recommended_action}</p>
-                      </div>
-                    )}
-                  </div>
-
-                  {/* Actions & Timestamps */}
-                  <div className="flex md:flex-col items-end justify-between md:justify-start gap-3 shrink-0">
-                    <div className="text-right text-xs text-slate-500 font-mono">
-                      <div>Detected {new Date(finding.detected_at).toLocaleDateString()}</div>
-                      {finding.resolved_at && (
-                        <div className="text-emerald-500/80">
-                          Resolved {new Date(finding.resolved_at).toLocaleDateString()}
-                        </div>
-                      )}
-                    </div>
-
-                    {!isResolved && (
-                      <div className="flex items-center gap-2">
-                        <button
-                          className="py-1.5 px-3 rounded-lg text-xs font-medium bg-amber-600 hover:bg-amber-500 text-white transition flex items-center gap-1.5 shadow-sm"
-                          onClick={() => {
-                            setActionFinding(finding)
-                            setActionType('request_changes')
-                            setManagerNotes('')
-                          }}
-                        >
-                          <RotateCcw size={13} />
-                          <span>Request Changes</span>
-                        </button>
-
-                        <button
-                          className="py-1.5 px-3 rounded-lg text-xs font-medium bg-emerald-600 hover:bg-emerald-500 text-white transition flex items-center gap-1.5 shadow-sm"
-                          onClick={() => {
-                            setActionFinding(finding)
-                            setActionType('resolve')
-                            setManagerNotes('')
-                          }}
-                        >
-                          <Check size={13} />
-                          <span>Resolve</span>
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                </div>
-              </div>
-            )
-          })
-        )}
-      </div>
-
-      {/* Action Modal (Resolve or Request Changes) */}
-      {actionFinding && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm">
-          <div className="content-card w-full max-w-lg overflow-hidden border border-slate-700 shadow-2xl">
-            <div className="card-header flex items-center justify-between border-b border-slate-800">
-              <div className="flex items-center gap-2">
-                {actionType === 'resolve' ? (
-                  <CheckCircle2 size={18} className="text-emerald-400" />
-                ) : (
-                  <RotateCcw size={18} className="text-amber-400" />
-                )}
-                <h3 className="card-title text-base font-semibold">
-                  {actionType === 'resolve' ? 'Remediate Sentinel Finding' : 'Request Handover Revisions'}
-                </h3>
-              </div>
-              <button
-                onClick={() => setActionFinding(null)}
-                className="text-slate-400 hover:text-slate-200"
-              >
-                <X size={18} />
+    <main className={`section-container sentinel-page sentinel-state-${scanState}`}>
+      {scanState === 'standby' && <>
+        <header className="sentinel-standby">
+          <div className="sentinel-brand-block">
+            <span className="sentinel-eyebrow"><ShieldAlert size={15} /> SYNORA SENTINEL <i /> PROJECT INTELLIGENCE</span>
+            <h1>Scan a project.<br /><em>Protect what it knows.</em></h1>
+            <p>Sentinel checks project handovers for missing knowledge, unsupported work claims, broken references, and ownership risks.</p>
+            <div className="sentinel-project-control">
+              <label htmlFor="sentinel-project">Project to inspect</label>
+              <select id="sentinel-project" value={selectedProject} onChange={(event) => resetProjectScan(event.target.value)} disabled={sourceLoading}>
+                <option value="">{sourceLoading ? 'Loading projects…' : 'Choose a project'}</option>
+                {projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}
+              </select>
+              <button type="button" className="sentinel-run-button" onClick={() => void runSentinel()} disabled={!selectedProject || sourceLoading}>
+                <Activity size={18} /> RUN SENTINEL <ArrowUpRight size={16} />
               </button>
             </div>
+          </div>
+          <div className="sentinel-standby-status"><span><Activity size={20} /></span><div><b>STANDBY</b><small>Awaiting project selection</small></div></div>
+        </header>
+        {selectedProject && <section className="sentinel-standby-sources" aria-label="Data source availability">
+          <div><span className="sentinel-source-led" /><b>Data sources</b><small>Availability for {selectedProjectName}</small></div>
+          <span><Database size={15} /> Project record <i>Available</i></span>
+          <span><FileText size={15} /> Handover records <i>{sourceLoading ? 'Checking' : sourceDataAvailable ? `${selectedSourceHandovers.length} available` : 'Unavailable'}</i></span>
+          <span><GitBranch size={15} /> Repositories <i>{sourceLoading ? 'Checking' : !sourceDataAvailable && !selectedProjectRecord?.repository_url ? 'Unavailable' : repositoryCount ? `${repositoryCount} recorded` : 'None recorded'}</i></span>
+          <span><Link2 size={15} /> Documentation <i>{sourceLoading ? 'Checking' : sourceDataAvailable ? documentLinkCount ? `${documentLinkCount} links` : 'None recorded' : 'Unavailable'}</i></span>
+        </section>}
+        <p className="sentinel-standby-note">No project findings or recommendations are loaded until you run Sentinel.</p>
+        {error && <div className="sentinel-inline-error" role="alert">{error}<button onClick={() => setError(null)} aria-label="Dismiss error"><X size={16} /></button></div>}
+      </>}
 
-            <form onSubmit={handleConfirmAction} className="p-6 space-y-4">
-              {/* Action Type Toggle */}
-              <div>
-                <label className="text-xs font-semibold text-slate-400 uppercase tracking-wider block mb-1">
-                  Manager Action
-                </label>
-                <div className="grid grid-cols-2 gap-2">
-                  <button
-                    type="button"
-                    className={`py-2 px-3 rounded-lg text-xs font-semibold border transition flex items-center justify-center gap-1.5 ${
-                      actionType === 'resolve'
-                        ? 'bg-emerald-950/70 border-emerald-500 text-emerald-200'
-                        : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
-                    }`}
-                    onClick={() => setActionType('resolve')}
-                  >
-                    <Check size={14} />
-                    <span>Mark Resolved</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    className={`py-2 px-3 rounded-lg text-xs font-semibold border transition flex items-center justify-center gap-1.5 ${
-                      actionType === 'request_changes'
-                        ? 'bg-amber-950/70 border-amber-500 text-amber-200'
-                        : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
-                    }`}
-                    onClick={() => setActionType('request_changes')}
-                  >
-                    <RotateCcw size={14} />
-                    <span>Request Changes</span>
-                  </button>
-                </div>
-              </div>
-
-              <div>
-                <label className="text-xs font-semibold text-slate-400 uppercase tracking-wider block mb-1">
-                  Reviewing Manager Attribution
-                </label>
-                <input
-                  type="text"
-                  required
-                  className="w-full px-3 py-2 text-xs rounded-lg bg-slate-950 border border-slate-800 text-slate-100 focus:outline-none focus:border-red-500"
-                  value={managerName}
-                  onChange={(e) => setManagerName(e.target.value)}
-                />
-              </div>
-
-              <div>
-                <label className="text-xs font-semibold text-slate-400 uppercase tracking-wider block mb-1">
-                  {actionType === 'resolve' ? 'Resolution Evidence Notes' : 'Handover Revision Instructions'}
-                </label>
-                <textarea
-                  required
-                  rows={4}
-                  className="w-full px-3 py-2 text-xs rounded-lg bg-slate-950 border border-slate-800 text-slate-100 focus:outline-none focus:border-red-500 resize-none"
-                  placeholder={
-                    actionType === 'resolve'
-                      ? "Document evidence corroborating resolution (e.g. 'PR #402 merged into main with pass test logs; architecture spec uploaded')."
-                      : "Explain required changes to the employee (e.g. 'Please clarify discrepancy between completed Kafka migration and unresolved blocker #2 before resubmitting')."
-                  }
-                  value={managerNotes}
-                  onChange={(e) => setManagerNotes(e.target.value)}
-                />
-              </div>
-
-              <div className="p-3 rounded-lg bg-slate-950/60 border border-slate-800 text-xs text-slate-400">
-                <span className="text-red-400 font-semibold block mb-0.5">Audit Integrity Trail:</span>
-                {actionType === 'resolve'
-                  ? 'Resolving this finding recalculates the project Handover Integrity Score and records an immutable Audit Log entry.'
-                  : 'Requesting changes updates the handover status to changes_requested and returns the dossier to the employee for remediation.'}
-              </div>
-
-              <div className="flex items-center justify-end gap-3 pt-3 border-t border-slate-800">
-                <button
-                  type="button"
-                  className="px-4 py-2 text-xs rounded-lg text-slate-400 hover:text-slate-200 transition"
-                  onClick={() => setActionFinding(null)}
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={submittingAction}
-                  className={`px-4 py-2 text-xs font-semibold rounded-lg text-white transition flex items-center gap-1.5 shadow ${
-                    actionType === 'resolve'
-                      ? 'bg-emerald-600 hover:bg-emerald-500'
-                      : 'bg-amber-600 hover:bg-amber-500'
-                  }`}
-                >
-                  <Check size={14} />
-                  <span>
-                    {submittingAction
-                      ? 'Recording Action...'
-                      : actionType === 'resolve'
-                      ? 'Confirm Resolution'
-                      : 'Submit Change Request'}
-                  </span>
-                </button>
-              </div>
-            </form>
+      {isRunning && <section className="sentinel-scan-screen" aria-live="polite" aria-busy="true">
+        <div className="sentinel-scan-header"><span className="sentinel-eyebrow"><i /> SENTINEL LIVE SCAN · {selectedProjectName}</span><span className="sentinel-session-ref">RUN REF {scanSessionId?.slice(0, 8).toUpperCase()}</span></div>
+        <div className="sentinel-scan-layout">
+          <div className="sentinel-scan-console">
+            <span className="sentinel-eyebrow">INTELLIGENCE ENGINE</span><h2>{scanState === 'initializing' ? 'Opening secure scan session' : scanState === 'scanning' ? 'Inspecting project records' : scanState === 'analyzing' ? 'Correlating findings and evidence' : 'Generating project report'}</h2>
+            <p className="sentinel-live-disclaimer">The Sentinel endpoint returns one completed scan response. Stage indicators show the request and report workflow; the backend does not stream per-file progress.</p>
+            <ol className="sentinel-stage-list">{stages.map((stage, index) => <li key={stage.key} className={index < activeStageIndex ? 'done' : index === activeStageIndex ? 'current' : ''}><span>{index < activeStageIndex ? <Check size={14} /> : String(index + 1).padStart(2, '0')}</span>{stage.label}<i /></li>)}</ol>
+            <div className="sentinel-scan-source-list"><b>PROJECT SOURCES</b><span><CheckCircle2 size={14} /> Project and handover records</span><span><CheckCircle2 size={14} /> Recorded repository and documentation links</span><span><CheckCircle2 size={14} /> Knowledge ownership and task status</span></div>
+            <div className="sentinel-live-counters"><div><small>HANDOVERS SCANNED</small><b>{scanResponse ? scanResponse.scanned_handovers_count : '—'}</b></div><div><small>NEW FINDINGS</small><b>{scanResponse ? scanResponse.new_findings_created : '—'}</b></div><div><small>ACTIVE FINDINGS</small><b>{scanResponse ? scanResponse.active_findings_total : '—'}</b></div></div>
+            {scanResponse?.detected_findings?.length ? <div className="sentinel-live-feed"><b>SERVER DETECTIONS</b>{scanResponse.detected_findings.slice(0, 3).map((finding) => <span key={finding.id}><i className={finding.risk_level} />{finding.category.replaceAll('_', ' ')} · {finding.risk_level}</span>)}</div> : null}
           </div>
         </div>
-      )}
+      </section>}
 
-      {/* Formula Transparency Modal */}
-      {showFormulaModal && overview && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm">
-          <div className="content-card w-full max-w-xl max-h-[90vh] overflow-y-auto border border-slate-700 shadow-2xl">
-            <div className="card-header flex items-center justify-between border-b border-slate-800">
-              <div className="flex items-center gap-2">
-                <HelpCircle size={18} className="text-red-400" />
-                <h3 className="card-title text-base font-semibold">
-                  Handover Integrity Scoring Formula
-                </h3>
-              </div>
-              <button
-                onClick={() => setShowFormulaModal(false)}
-                className="text-slate-400 hover:text-slate-200"
-              >
-                <X size={18} />
-              </button>
-            </div>
+      {scanState === 'failed' && <section className="sentinel-outcome sentinel-outcome-failed" role="alert"><Siren size={30} /><div><span className="sentinel-eyebrow">SCAN FAILED</span><h2>Sentinel could not complete the scan.</h2><p>{error || 'The server did not confirm a completed scan.'}</p></div><button className="sentinel-run-button" onClick={() => void runSentinel()}><RefreshCw size={16} /> Try again</button></section>}
 
-            <div className="p-6 space-y-5 text-xs text-slate-300">
-              <div className="p-3.5 rounded-lg bg-slate-950 border border-slate-800 font-mono text-red-300">
-                {overview.formula}
-              </div>
+      {resultsVisible && <>
+        <header className="sentinel-results-topbar"><div><span className="sentinel-eyebrow"><ShieldCheck size={14} /> SCAN REPORT · {scanState === 'partial' ? 'PARTIAL' : 'COMPLETED'}</span><h1>{selectedProjectName}</h1><p>Project intelligence generated from completed Sentinel scan data.</p></div><div className="sentinel-results-actions"><span className="sentinel-session-ref">RUN {scanSessionId?.slice(0, 8).toUpperCase()}</span><button className="sentinel-rescan-button" onClick={() => void runSentinel()}><RefreshCw size={15} /> RESCAN</button></div></header>
+        {error && <div className="sentinel-inline-error" role="alert">{error}<button onClick={() => setError(null)} aria-label="Dismiss error"><X size={16} /></button></div>}
+        {partialMessage && <div className="sentinel-inline-warning" role="status"><AlertTriangle size={16} />{partialMessage}</div>}
+        {successMessage && <div className="sentinel-inline-success" role="status"><CheckCircle2 size={16} />{successMessage}</div>}
 
-              <div>
-                <h4 className="font-semibold text-slate-200 uppercase tracking-wider mb-2">
-                  Base Score Components (Max 100 Points)
-                </h4>
-                <div className="space-y-2">
-                  <div className="p-2.5 rounded bg-slate-950 border border-slate-800 flex justify-between">
-                    <span>Handover Section Completeness (6 mandatory sections)</span>
-                    <span className="font-mono font-bold text-slate-200">Max 30 pts</span>
-                  </div>
-                  <div className="p-2.5 rounded bg-slate-950 border border-slate-800 flex justify-between">
-                    <span>Verified Attached Documentation (Specifications / Runbooks)</span>
-                    <span className="font-mono font-bold text-slate-200">Max 30 pts</span>
-                  </div>
-                  <div className="p-2.5 rounded bg-slate-950 border border-slate-800 flex justify-between">
-                    <span>Supported Completed Tasks Evidence Ratio</span>
-                    <span className="font-mono font-bold text-slate-200">Max 25 pts</span>
-                  </div>
-                  <div className="p-2.5 rounded bg-slate-950 border border-slate-800 flex justify-between">
-                    <span>Reproducible Environment Setup Instructions</span>
-                    <span className="font-mono font-bold text-slate-200">Max 15 pts</span>
-                  </div>
-                </div>
-              </div>
+        <section className="sentinel-overview-grid" aria-label="Project health overview">
+          <article className="sentinel-module sentinel-health-module"><div className="sentinel-module-heading"><span><ShieldCheck size={17} /> PROJECT HEALTH</span><b>{projectDetail?.grade ? `GRADE ${projectDetail.grade}` : 'SCAN DATA'}</b></div><div className="sentinel-health-score">{projectDetail ? `${projectDetail.integrity_score}%` : '—'}<small>integrity</small></div><div className="sentinel-health-bar"><i style={{ width: `${Math.max(0, Math.min(100, projectDetail?.integrity_score || 0))}%` }} /></div><div className="sentinel-health-meta"><span>{projectHandovers.length} handovers</span><span>{completion.percentage == null ? 'No task data' : `${completion.percentage}% task completion`}</span></div></article>
+          <article className="sentinel-module sentinel-risk-summary"><div className="sentinel-module-heading"><span><Siren size={17} /> RISK INTELLIGENCE</span><b>{activeFindings.length} active</b></div><div className="sentinel-risk-counts">{(['critical', 'high', 'medium', 'low'] as const).map((level) => <div className={`risk-${level}`} key={level}><i /><strong>{severityCounts[level]}</strong><small>{level}</small></div>)}</div><small className="sentinel-module-foot">Counts reflect findings returned for this project.</small></article>
+          <article className="sentinel-module sentinel-completion-module"><div className="sentinel-module-heading"><span><Activity size={17} /> COMPLETION</span><b>HANDOVER TASKS</b></div>{completion.percentage == null ? <div className="sentinel-no-data">No tracked tasks</div> : <><div className="sentinel-completion-visual"><div className="sentinel-completion-donut" style={{ background: `conic-gradient(#00ffb2 ${completion.percentage}%, #173331 ${completion.percentage}% 100%)` }}><span>{completion.percentage}%</span></div><div><b>{completion.completed}</b><small>completed</small><b>{completion.pending}</b><small>pending</small></div></div><div className="sentinel-task-progress-list">{projectHandovers.filter((handover) => (handover.completed_tasks?.length || 0) + (handover.pending_tasks?.length || 0) > 0).slice(0, 3).map((handover) => { const done = handover.completed_tasks?.length || 0; const total = done + (handover.pending_tasks?.length || 0); return <div key={handover.id}><span>{handover.employee_name}</span><b>{Math.round(done / total * 100)}%</b><i><em style={{ width: `${Math.round(done / total * 100)}%` }} /></i></div> })}</div></>}</article>
+        </section>
 
-              <div>
-                <h4 className="font-semibold text-slate-200 uppercase tracking-wider mb-2">
-                  Finding Penalties
-                </h4>
-                <div className="space-y-2">
-                  <div className="p-2.5 rounded bg-slate-950 border border-slate-800 flex justify-between text-red-400">
-                    <span>Critical (Contradictions, Missing Docs, SPOF $\le 1.0$)</span>
-                    <span className="font-mono font-bold">-20 pts per finding</span>
-                  </div>
-                  <div className="p-2.5 rounded bg-slate-950 border border-slate-800 flex justify-between text-amber-400">
-                    <span>High (Incomplete Sections, Unsupported Claims, Broken URLs)</span>
-                    <span className="font-mono font-bold">-10 pts per finding</span>
-                  </div>
-                  <div className="p-2.5 rounded bg-slate-950 border border-slate-800 flex justify-between text-yellow-400">
-                    <span>Medium (Missing Environment Runbook, Stale Doc Reference)</span>
-                    <span className="font-mono font-bold">-5 pts per finding</span>
-                  </div>
-                </div>
-              </div>
+        <section className="sentinel-analysis-grid">
+          <article className="sentinel-module sentinel-gap-module"><div className="sentinel-module-heading"><span><Network size={17} /> KNOWLEDGE GAP DETECTOR</span><b>{knowledgeGaps.length} gaps</b></div>{knowledgeGaps.length ? <ul className="sentinel-compact-list">{knowledgeGaps.slice(0, 6).map((finding) => <li key={finding.id}><i className={finding.risk_level} /><div><b>{finding.category.replaceAll('_', ' ')}</b><small>{finding.description}</small></div><button onClick={() => void openFinding(finding)} aria-label={`Inspect ${finding.category.replaceAll('_', ' ')}`}><ArrowUpRight size={15} /></button></li>)}</ul> : <p className="sentinel-empty-copy">This completed scan returned no knowledge gap findings.</p>}</article>
+          <article className="sentinel-module sentinel-activity-module"><div className="sentinel-module-heading"><span><Clock3 size={17} /> PROJECT ACTIVITY</span><b>{projectHandovers.length} records</b></div>{projectHandovers.length ? <ul className="sentinel-activity-list">{[...projectHandovers].sort((a, b) => b.updated_at.localeCompare(a.updated_at)).slice(0, 5).map((handover) => <li key={handover.id}><i /><div><b>{handover.employee_name}</b><span>{handover.status.replaceAll('_', ' ')} · updated {new Date(handover.updated_at).toLocaleDateString()}</span></div></li>)}</ul> : <p className="sentinel-empty-copy">No handover activity is available for this project.</p>}</article>
+          <article className="sentinel-module sentinel-ownership-module"><div className="sentinel-module-heading"><span><Users size={17} /> DEPENDENCIES & OWNERSHIP</span><b>{projectHandovers.length} handovers</b></div>{projectHandovers.length ? <ul className="sentinel-ownership-list">{projectHandovers.slice(0, 5).map((handover) => <li key={handover.id}><div><b>{handover.assigned_to_name || handover.employee_name}</b><small>{handover.assigned_to_name ? 'Assigned owner' : 'Submitting employee'}</small></div><span>{handover.critical_dependencies?.length || 0} dependencies</span><p>{handover.critical_dependencies?.slice(0, 2).join(' · ') || 'No critical dependencies recorded'}</p></li>)}</ul> : <p className="sentinel-empty-copy">No handover ownership or dependency records are available.</p>}</article>
+          <article className="sentinel-module sentinel-recommendations-module"><div className="sentinel-module-heading"><span><ShieldAlert size={17} /> SENTINEL RECOMMENDATIONS</span><b>Evidence based</b></div>{activeFindings.filter((finding) => finding.recommended_action).length ? <ul className="sentinel-recommendation-list">{activeFindings.filter((finding) => finding.recommended_action).slice(0, 5).map((finding) => <li key={finding.id}><span className={`sentinel-severity-pill ${finding.risk_level}`}>{finding.risk_level}</span><div><b>{finding.category.replaceAll('_', ' ')}</b><p>{finding.recommended_action}</p><button onClick={() => void openFinding(finding)}>Review finding <ArrowUpRight size={13} /></button></div></li>)}</ul> : <p className="sentinel-empty-copy">No corrective actions were returned by this scan.</p>}</article>
+          <article className="sentinel-module sentinel-resolution-module"><div className="sentinel-module-heading"><span><CheckCircle2 size={17} /> MANAGER RESOLUTION CENTER</span><b>{activeFindings.length} open</b></div><div className="sentinel-resolution-summary"><span><b>{activeFindings.filter((finding) => findingStatus(finding) === 'Acknowledged').length}</b> acknowledged</span><span><b>{findings.filter((finding) => finding.is_resolved).length}</b> resolved</span><span><b>{projectHandovers.filter((handover) => Boolean(handover.assigned_to)).length}</b> assigned handovers</span></div>{activeFindings.length ? <ul className="sentinel-resolution-list">{activeFindings.slice(0, 4).map((finding) => <li key={finding.id}><span className={`sentinel-risk-dot ${finding.risk_level}`} /><div><b>{finding.category.replaceAll('_', ' ')}</b><small>{findingStatus(finding)}</small></div><button onClick={() => void openFinding(finding)}>{canManage ? 'Review case' : 'Inspect'} <ArrowUpRight size={13} /></button></li>)}</ul> : <p className="sentinel-empty-copy">No open findings require manager review.</p>}</article>
+          <article className="sentinel-module sentinel-system-module"><div className="sentinel-module-heading"><span><Database size={17} /> SYSTEM HEALTH</span><b>{health?.status || 'Unavailable'}</b></div><div className="sentinel-system-readouts"><div><span>API service</span><b>{health?.service || '—'}</b></div><div><span>Database</span><b>{health?.database || health?.database_type || '—'}</b></div><div><span>Response latency</span><b>{health?.latency_ms != null ? `${health.latency_ms} ms` : '—'}</b></div><div><span>Checked</span><b>{health?.timestamp ? new Date(health.timestamp).toLocaleTimeString() : 'Not available'}</b></div></div></article>
+          <article className="sentinel-module sentinel-links-module"><div className="sentinel-module-heading"><span><Link2 size={17} /> IMPORTANT LINKS & REPOSITORIES</span><b>{importantLinks.length} recorded</b></div>{importantLinks.length ? <ul className="sentinel-links-list">{importantLinks.map((link) => <li key={`${link.url}-${link.source}`}><span>{link.type === 'Repository' ? <GitBranch size={15} /> : <FileText size={15} />}</span><div><b>{link.type}</b><small>{link.source}</small></div><a href={link.url} target="_blank" rel="noreferrer noopener" title={link.url}>{link.label}<ExternalLink size={13} /></a></li>)}</ul> : <p className="sentinel-empty-copy">No repository or documentation links are recorded for this project.</p>}</article>
+        </section>
 
-              <div className="flex justify-end pt-3 border-t border-slate-800">
-                <button
-                  type="button"
-                  className="px-4 py-2 text-xs font-semibold rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 transition"
-                  onClick={() => setShowFormulaModal(false)}
-                >
-                  Close Rules
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-    </div>
+        <section className="sentinel-module sentinel-findings-module" aria-labelledby="sentinel-findings-title"><div className="sentinel-module-heading sentinel-findings-heading"><span id="sentinel-findings-title"><Siren size={17} /> INTERACTIVE FINDINGS & EVIDENCE</span><b>{filteredFindings.length} / {findings.length}</b></div><div className="sentinel-findings-toolbar"><label><Search size={15} /><input placeholder="Search findings and evidence" value={searchQuery} onChange={(event) => setSearchQuery(event.target.value)} /></label><select aria-label="Filter by severity" value={selectedSeverity} onChange={(event) => setSelectedSeverity(event.target.value)}><option value="all">All severities</option>{['critical', 'high', 'medium', 'low'].map((value) => <option key={value}>{value}</option>)}</select><select aria-label="Filter by category" value={selectedCategory} onChange={(event) => setSelectedCategory(event.target.value)}><option value="all">All categories</option>{[...new Set(findings.map((finding) => finding.category))].map((value) => <option key={value}>{value}</option>)}</select><div className="sentinel-status-filter">{(['active', 'resolved', 'all'] as const).map((value) => <button key={value} className={statusFilter === value ? 'selected' : ''} onClick={() => setStatusFilter(value)}>{value} {value === 'all' ? findings.length : findings.filter((finding) => value === 'resolved' ? finding.is_resolved : !finding.is_resolved).length}</button>)}</div></div>
+          {filteredFindings.length ? <div className="sentinel-finding-list">{filteredFindings.map((finding) => <button className="sentinel-finding-row" key={finding.id} onClick={() => void openFinding(finding)}><span className={`sentinel-risk-dot ${finding.risk_level}`} /><span className="sentinel-finding-category">{finding.category.replaceAll('_', ' ')}</span><span className="sentinel-finding-description-short">{finding.description}</span><span className="sentinel-finding-status">{findingStatus(finding)}</span><ArrowUpRight size={15} /></button>)}</div> : <p className="sentinel-empty-copy">No findings match the current filters.</p>}
+        </section>
+
+        <section className="sentinel-report-grid"><article className="sentinel-module"><div className="sentinel-module-heading"><span><FileText size={17} /> SCAN REPORT</span><b>Confirmed by backend</b></div><div className="sentinel-report-metrics"><div><small>Handovers scanned</small><b>{scanResponse?.scanned_handovers_count ?? '—'}</b></div><div><small>New findings created</small><b>{scanResponse?.new_findings_created ?? '—'}</b></div><div><small>Active findings</small><b>{scanResponse?.active_findings_total ?? '—'}</b></div><div><small>Integrity score</small><b>{scanResponse ? `${scanResponse.integrity_score}%` : '—'}</b></div></div><p>{scanResponse?.message}</p><small>Run started {scanStartedAt ? new Date(scanStartedAt).toLocaleString() : '—'} · {scanSessionId?.slice(0, 8).toUpperCase()}</small></article>
+      <article className="sentinel-module"><div className="sentinel-module-heading"><span><Activity size={17} /> HISTORICAL COMPARISON</span><b>{previousScan ? `vs ${new Date(previousScan.timestamp).toLocaleDateString()}` : 'First run'}</b></div>{comparison ? <div className="sentinel-comparison-grid"><div><b>{comparison.newFindings.length}</b><small>New</small></div><div><b>{comparison.recurringFindings.length}</b><small>Recurring</small></div><div><b>{comparison.resolvedFindings.length}</b><small>Resolved</small></div><div><b>{comparison.removedFromCurrent.length}</b><small>No longer active</small></div></div> : <p className="sentinel-empty-copy">{!findingsComplete ? 'Comparison unavailable until the full findings list is loaded.' : previousScan ? 'This older scan has no saved finding snapshot for comparison.' : 'Run Sentinel again to compare findings against the prior recorded scan.'}</p>}{scanHistory.length > 0 && <ol className="sentinel-history-list">{scanHistory.slice(0, 4).map((session) => <li key={session.scan_id}><span>{new Date(session.timestamp).toLocaleString()}</span><b>{session.new_findings_created ?? '—'} new · {session.active_findings_total ?? '—'} active · {session.integrity_score == null ? '—' : `${session.integrity_score}%`}</b></li>)}</ol>}</article>
+        </section>
+      </>}
+
+      {detailFinding && <div className="sentinel-modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setDetailFinding(null) }}><section className="sentinel-detail-modal" role="dialog" aria-modal="true" aria-labelledby="sentinel-detail-title" onKeyDown={(event) => { if (event.key === 'Escape') setDetailFinding(null) }}><header><div><span className={`sentinel-severity-pill ${detailFinding.risk_level}`}>{findingStatus(detailFinding)}</span><h2 id="sentinel-detail-title">{detailFinding.category.replaceAll('_', ' ')}</h2></div><button onClick={() => setDetailFinding(null)} aria-label="Close finding details"><X size={19} /></button></header><div className="sentinel-detail-body"><section><small>WHY SENTINEL FLAGGED THIS</small><p>{detailFinding.description}</p></section><section><small>SUPPORTING EVIDENCE</small><p>{detailFinding.evidence_source || 'The scan did not attach a separate evidence reference. The finding description above is the evidence returned by Sentinel.'}</p></section><section><small>RECOMMENDED CORRECTIVE ACTION</small><p>{detailFinding.recommended_action || 'No corrective action was included in the scan response.'}</p></section><section><small>POTENTIAL IMPACT</small><p>{detailFinding.risk_level.toLowerCase()} severity · assess the described continuity or handover risk before closing this finding.</p></section><small>Detected {new Date(detailFinding.detected_at).toLocaleString()} · Confidence {detailFinding.confidence_score == null ? 'not provided' : `${Math.round(detailFinding.confidence_score * 100)}%`}</small>
+            {canManage && projectHandovers.length > 0 && <div className="sentinel-assignment"><h3>Assign related handover</h3><label>Handover<select value={selectedHandoverId} onChange={(event) => setSelectedHandoverId(event.target.value)}>{projectHandovers.map((handover) => <option key={handover.id} value={handover.id}>{handover.employee_name} · {handover.status}</option>)}</select></label><label>Responsible employee<select value={selectedAssigneeId} onChange={(event) => setSelectedAssigneeId(event.target.value)}><option value="">Select an employee</option>{assignees.map((assignee) => <option key={assignee.id} value={assignee.id}>{assignee.full_name} · {assignee.email}</option>)}</select></label><button disabled={assigning || !selectedAssigneeId} onClick={() => void handleAssign()}>{assigning ? 'Assigning…' : 'Assign handover'}</button></div>}
+            {canManage && <label className="sentinel-resolution-notes">Manager note<textarea value={resolutionNotes} onChange={(event) => setResolutionNotes(event.target.value)} placeholder="Record review context or resolution evidence" rows={3} /></label>}
+          </div>{canManage && <footer><button disabled={resolving || detailFinding.is_resolved} onClick={() => void handleFindingAction('acknowledge')}>Acknowledge</button><button disabled={resolving || detailFinding.is_resolved} onClick={() => void handleFindingAction('request_changes')}>Request changes</button><button disabled={resolving || detailFinding.is_resolved} onClick={() => void handleFindingAction('dismiss')}>Dismiss</button><button className="resolve" disabled={resolving || detailFinding.is_resolved} onClick={() => void handleFindingAction('resolve')}>{resolving ? 'Saving…' : detailFinding.is_resolved ? 'Resolved' : 'Resolve'}</button></footer>}</section></div>}
+    </main>
   )
 }

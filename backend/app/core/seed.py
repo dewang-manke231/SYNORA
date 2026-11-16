@@ -11,7 +11,9 @@ Seeds realistic enterprise baseline records across all entities:
 - Environment recreate specs
 """
 from datetime import datetime, timezone
+from pathlib import Path
 import secrets
+from sqlalchemy import inspect
 from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.core.database import SessionLocal, engine, Base
@@ -39,6 +41,11 @@ PUBLIC_DEMO_ORGANIZATION_ID = "org-synora-public-demo"
 PUBLIC_DEMO_MANAGER_ID = "usr-synora-demo-manager"
 PUBLIC_DEMO_EMPLOYEE_ID = "usr-synora-demo-employee"
 PUBLIC_DEMO_PROJECT_ID = "prj-synora-public-demo"
+PUBLIC_DEMO_PROJECTS = (
+    ("prj-synora-demo-payments", "Payments & Settlement", "demo-payments-settlement", "Fictional payment processing workspace for exploring project health and handovers."),
+    ("prj-synora-demo-ingestion", "Data Ingestion Pipeline", "demo-data-ingestion-pipeline", "Fictional event ingestion and data quality project for exploring continuity workflows."),
+    ("prj-synora-demo-identity", "Identity & Access Platform", "demo-identity-access-platform", "Fictional identity services project with sample ownership and knowledge continuity context."),
+)
 PUBLIC_DEMO_ROLE_USER_IDS = {
     "manager": PUBLIC_DEMO_MANAGER_ID,
     "employee": PUBLIC_DEMO_EMPLOYEE_ID,
@@ -127,6 +134,63 @@ def _seed_public_demo_workspace(db: Session) -> None:
         )
         db.add(project)
         db.flush()
+
+    # Keep a small, idempotent project catalog available to both public demo roles.
+    for project_id, name, slug, description in PUBLIC_DEMO_PROJECTS:
+        demo_project = db.query(Project).filter(Project.id == project_id).first()
+        if demo_project and demo_project.organization_id != PUBLIC_DEMO_ORGANIZATION_ID:
+            raise RuntimeError("A reserved public demo project ID is already in use.")
+        if not demo_project:
+            db.add(Project(
+                id=project_id,
+                organization_id=PUBLIC_DEMO_ORGANIZATION_ID,
+                name=name,
+                slug=slug,
+                description=description,
+                bus_factor=1.0,
+                knowledge_coverage_score=0.0,
+            ))
+
+    # Give the isolated public demo real, inspectable project-file inventories so
+    # Loss Radar can demonstrate evidence-based missing-file checks immediately.
+    db.flush()
+    demo_source_files = (
+        ("doc-synora-demo-ingestion-manifest", "prj-synora-demo-ingestion", "pyproject.toml", "[project]\nname = 'demo-ingestion-pipeline'\nversion = '0.1.0'\ndependencies = ['pydantic>=2']\n"),
+        ("doc-synora-demo-ingestion-source", "prj-synora-demo-ingestion", "src/pipeline.py", "\"\"\"Fictional demo ingestion pipeline entry point.\"\"\"\n\ndef ingest_batch(records):\n    return [record for record in records if record is not None]\n"),
+        ("doc-synora-demo-payments-manifest", "prj-synora-demo-payments", "package.json", '{"name":"demo-payments","version":"0.1.0","scripts":{"test":"vitest"}}'),
+        ("doc-synora-demo-payments-source", "prj-synora-demo-payments", "src/settlement.ts", "// Fictional demo settlement module.\nexport const settle = (amount: number) => ({ amount, status: 'queued' as const })\n"),
+        ("doc-synora-demo-payments-readme", "prj-synora-demo-payments", "README.md", "# Demo Payments & Settlement\n\nFictional TypeScript settlement service for testing Synora continuity checks.\n"),
+        ("doc-synora-demo-identity-manifest", "prj-synora-demo-identity", "Cargo.toml", "[package]\nname = 'demo-identity-platform'\nversion = '0.1.0'\nedition = '2021'\n\n[dependencies]\nserde = '1'\n"),
+        ("doc-synora-demo-identity-source", "prj-synora-demo-identity", "src/main.rs", "// Fictional demo identity service.\nfn main() { println!(\"identity service ready\"); }\n"),
+        ("doc-synora-demo-identity-readme", "prj-synora-demo-identity", "README.md", "# Demo Identity & Access Platform\n\nFictional Rust identity service for testing Synora continuity checks.\n"),
+        ("doc-synora-demo-sample-manifest", PUBLIC_DEMO_PROJECT_ID, "go.mod", "module example.com/continuity-sample\n\ngo 1.22\n"),
+        ("doc-synora-demo-sample-source", PUBLIC_DEMO_PROJECT_ID, "cmd/server/main.go", "package main\n\nimport \"fmt\"\n\nfunc main() { fmt.Println(\"continuity sample ready\") }\n"),
+        ("doc-synora-demo-sample-readme", PUBLIC_DEMO_PROJECT_ID, "README.md", "# Continuity Sample Project\n\nFictional Go service for testing Synora continuity checks.\n"),
+    )
+    for document_id, project_id, filename, raw_text in demo_source_files:
+        existing_document = db.query(Document).filter(Document.id == document_id).first()
+        if existing_document:
+            if existing_document.project_id != project_id:
+                raise RuntimeError("A reserved public demo document ID is already in use.")
+            demo_document = existing_document
+        else:
+            demo_document = Document(
+                id=document_id,
+                project_id=project_id,
+                uploaded_by_id=PUBLIC_DEMO_EMPLOYEE_ID,
+            )
+            db.add(demo_document)
+        demo_document.filename = filename
+        demo_document.content_type = "text/markdown" if filename.lower().endswith(".md") else "text/plain"
+        demo_document.file_size = len(raw_text.encode("utf-8"))
+        demo_document.processing_status = "processed"
+        demo_document.raw_text = raw_text
+        demo_document.metadata_tags = {
+            "original_filename": filename,
+            "file_extension": filename.rsplit(".", 1)[-1],
+            "chunk_count": 0,
+            "demo_sample": True,
+        }
 
     if not db.query(KnowledgeLossIndicator).filter_by(id="rad-synora-demo-gap").first():
         db.add(KnowledgeLossIndicator(
@@ -605,17 +669,24 @@ The transaction ledger is synchronized synchronously across two availability zon
 
 
 def init_db() -> None:
-    """Create all tables and seed database if empty."""
-    from sqlalchemy import text
-    if not str(engine.url).startswith("sqlite"):
-        try:
-            with engine.connect() as conn:
-                conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector;"))
-                conn.commit()
-        except Exception:
-            pass
+    """Apply production migrations or create local tables, then seed configured demo data."""
+    if settings.ENVIRONMENT.strip().lower() == "production":
+        existing_tables = set(inspect(engine).get_table_names())
+        application_tables = set(Base.metadata.tables)
+        if "alembic_version" not in existing_tables and existing_tables.intersection(application_tables):
+            raise RuntimeError(
+                "Existing application tables have no Alembic version. "
+                "Verify the schema and explicitly baseline it before production startup."
+            )
 
-    Base.metadata.create_all(bind=engine)
+        from alembic import command
+        from alembic.config import Config
+
+        alembic_ini = Path(__file__).resolve().parents[2] / "alembic.ini"
+        command.upgrade(Config(str(alembic_ini)), "head")
+    else:
+        Base.metadata.create_all(bind=engine)
+
     db = SessionLocal()
     try:
         seed_database(db)

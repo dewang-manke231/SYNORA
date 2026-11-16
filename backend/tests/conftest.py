@@ -10,6 +10,7 @@ os.environ.setdefault("DEMO_MANAGER_EMAIL", "manager@demo.test")
 os.environ.setdefault("DEMO_MANAGER_PASSWORD", "TestManagerPass!2026")
 os.environ.setdefault("DEMO_EMPLOYEE_EMAIL", "employee@demo.test")
 os.environ.setdefault("DEMO_EMPLOYEE_PASSWORD", "TestEmployeePass!2026")
+os.environ["EMBEDDING_PROVIDER"] = "mock"
 
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
@@ -42,7 +43,6 @@ seed_module.SessionLocal = TestingSessionLocal
 import app.core.config
 import app.services.storage
 app.core.config.settings.STORAGE_PROVIDER = "local"
-app.core.config.settings.EMBEDDING_PROVIDER = "mock"
 app.services.storage._storage_instance = app.services.storage.LocalStorageProvider()
 
 # The fixture creates and seeds its isolated database explicitly. Don't run the

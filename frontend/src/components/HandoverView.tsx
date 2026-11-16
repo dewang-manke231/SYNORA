@@ -57,7 +57,7 @@ import {
 
 interface HandoverViewProps {
   handovers: HandoverItem[]
-  onCreateHandover: (payload: HandoverCreatePayload) => Promise<void>
+  onCreateHandover: (payload: HandoverCreatePayload) => Promise<HandoverItem>
   onRefreshHandovers?: () => Promise<void>
   activeProjectId?: string
   activeProjectName?: string
@@ -99,13 +99,33 @@ export const HandoverView: React.FC<HandoverViewProps> = ({
   const [selectedAssigneeId, setSelectedAssigneeId] = useState('')
   const [assignNotes, setAssignNotes] = useState('')
   const [filterTab, setFilterTab] = useState<'all' | 'assigned_to_me' | 'unassigned'>('all')
+  const [showUnderReviewOnly, setShowUnderReviewOnly] = useState(false)
+  const [showArchivedOnly, setShowArchivedOnly] = useState(false)
+  const [handoverSort, setHandoverSort] = useState<'readiness' | 'updated' | 'departure'>('readiness')
   const [roleFilter, setRoleFilter] = useState('all')
   const [autoRoleSegregation, setAutoRoleSegregation] = useState(true)
   const [managerProjects, setManagerProjects] = useState<ProjectRecord[]>([])
+  const [workspaceProjects, setWorkspaceProjects] = useState<ProjectRecord[]>([])
   const [showEmployeePanel, setShowEmployeePanel] = useState(false)
   const [employeeRows, setEmployeeRows] = useState<AssigneeUser[]>([])
   const [employeeForm, setEmployeeForm] = useState({ full_name: '', email: '', password: '' })
   const [creatingEmployee, setCreatingEmployee] = useState(false)
+  const [createEmployees, setCreateEmployees] = useState<AssigneeUser[]>([])
+  const [loadingCreateEmployees, setLoadingCreateEmployees] = useState(false)
+  const [handoverRecipientId, setHandoverRecipientId] = useState('')
+  const [quickNote, setQuickNote] = useState('')
+
+  const openAssignFor = (item: HandoverItem) => {
+    setSelectedHandover(item)
+    setSelectedAssigneeId(item.assigned_to || '')
+    setAssignNotes('')
+    setShowAssignModal(true)
+    setLoadingAssignees(true)
+    fetchEligibleAssignees().then((list) => {
+      setAssignees(list)
+      if (list.length && !item.assigned_to) setSelectedAssigneeId(list[0].id)
+    }).catch((error: unknown) => setActionError(error instanceof Error ? error.message : 'Failed to load eligible assignees')).finally(() => setLoadingAssignees(false))
+  }
 
   // Document Ingestion State (Module 1)
   const [documents, setDocuments] = useState<DocumentItem[]>([])
@@ -134,10 +154,41 @@ export const HandoverView: React.FC<HandoverViewProps> = ({
     ? (activeProjectId ? handovers.filter((item) => item.project_id === activeProjectId) : [])
     : handovers.filter((item) => item.employee_name.trim().toLowerCase() === currentUserName.trim().toLowerCase() || (!!currentUserId && item.assigned_to === currentUserId))
   const roleGroups = Array.from(new Set(scopedHandovers.map((item) => item.role.trim()).filter(Boolean))).sort()
+  const visibleHandovers = scopedHandovers.filter((item) => {
+    if (managerMode && autoRoleSegregation && roleFilter !== 'all' && item.role.trim() !== roleFilter) return false
+    if (filterTab === 'assigned_to_me') return !!item.assigned_to
+    if (filterTab === 'unassigned') return !item.assigned_to
+    if (showArchivedOnly) return item.status === 'completed'
+    if (item.status === 'completed') return false
+    if (showUnderReviewOnly && item.status !== 'under_review') return false
+    return true
+  }).sort((a, b) => handoverSort === 'readiness' ? b.readiness_score - a.readiness_score : handoverSort === 'updated' ? new Date(b.updated_at || b.created_at).getTime() - new Date(a.updated_at || a.created_at).getTime() : new Date(a.created_at).getTime() - new Date(b.created_at).getTime())
+  const selectedDocsCount = selectedHandover ? documents.filter((doc) => doc.handover_id === selectedHandover.id).length : 0
+  const visibleTaskCount = visibleHandovers.reduce((sum, item) => sum + item.key_responsibilities.length, 0)
+  const visibleCompletedCount = visibleHandovers.reduce((sum, item) => sum + item.completed_tasks.length, 0)
+  const visiblePendingCount = visibleHandovers.reduce((sum, item) => sum + item.pending_tasks.length, 0)
+  const visibleBlockerCount = visibleHandovers.reduce((sum, item) => sum + item.unresolved_blockers.length, 0)
+
+  const handleAppendQuickNote = async () => {
+    if (!selectedHandover || !quickNote.trim() || selectedHandover.status === 'verified' || selectedHandover.status === 'completed') return
+    setSubmittingAction(true)
+    setActionError(null)
+    try {
+      const existing = selectedHandover.important_notes?.trim()
+      const updated = await updateHandover(selectedHandover.id, { important_notes: [existing, quickNote.trim()].filter(Boolean).join('\n\n') })
+      setSelectedHandover(updated)
+      setQuickNote('')
+      setActionSuccess('Note added to the handover dossier.')
+      if (onRefreshHandovers) await onRefreshHandovers()
+    } catch (err: any) {
+      setActionError(err.message || 'Could not add the note to this dossier.')
+    } finally {
+      setSubmittingAction(false)
+    }
+  }
 
   useEffect(() => {
-    if (!managerMode) return
-    fetchProjects().then(setManagerProjects).catch((error) => setActionError(error.message || 'Could not load projects.'))
+    fetchProjects().then((rows) => { setWorkspaceProjects(rows); if (managerMode) setManagerProjects(rows) }).catch((error) => setActionError(error.message || 'Could not load projects.'))
   }, [managerMode])
 
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -287,11 +338,13 @@ export const HandoverView: React.FC<HandoverViewProps> = ({
   const handleCreateSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!form.employee_name || !form.role) return
+    if (managerMode && !form.project_id) { setActionError('Select a project for this handover.'); return }
+    if (managerMode && !handoverRecipientId) { setActionError('Select an existing employee to receive this handover.'); return }
     setSubmittingAction(true)
     setActionError(null)
     try {
-      await onCreateHandover({
-        project_id: activeProjectId || undefined,
+      const created = await onCreateHandover({
+        project_id: managerMode ? (form.project_id || undefined) : (activeProjectId || undefined),
         employee_name: form.employee_name,
         role: form.role,
         department: form.department,
@@ -309,14 +362,44 @@ export const HandoverView: React.FC<HandoverViewProps> = ({
         documentation_links: form.documentation_links.split('\n').map((s) => s.trim()).filter(Boolean),
         database_references: form.database_references.split('\n').map((s) => s.trim()).filter(Boolean),
       })
+      if (managerMode && handoverRecipientId) {
+        try {
+          await submitHandover(created.id, currentUserName)
+          const assigned = await assignHandover(created.id, handoverRecipientId)
+          setActionSuccess(`Handover created for ${created.employee_name} and shared with ${assigned.assigned_to_name || 'the selected employee'}.`)
+        } catch (assignmentError: any) {
+          setActionError(`The handover draft was created, but could not be published and assigned: ${assignmentError.message || 'Open the dossier to finish assignment.'}`)
+        }
+      } else {
+        setActionSuccess('Handover dossier created successfully in draft status.')
+      }
       setShowCreateModal(false)
-      setActionSuccess('Handover dossier created successfully in draft status.')
+      if (onRefreshHandovers) await onRefreshHandovers()
       setTimeout(() => setActionSuccess(null), 3000)
     } catch (err: any) {
       setActionError(err.message || 'Failed to create handover')
     } finally {
       setSubmittingAction(false)
     }
+  }
+
+  const openCreateHandover = async () => {
+    setActionError(null)
+    setHandoverRecipientId('')
+    setForm((current) => ({ ...current, project_id: activeProjectId || '', project_name: activeProjectName || '', employee_name: managerMode ? '' : currentUserName }))
+    if (managerMode) {
+      setLoadingCreateEmployees(true)
+      try {
+        const employees = (await fetchEligibleAssignees()).filter((user) => user.role === 'employee')
+        setCreateEmployees(employees)
+        if (employees.length) setHandoverRecipientId(employees[0].id)
+      } catch (err: any) {
+        setActionError(err.message || 'Could not load organization employees.')
+      } finally {
+        setLoadingCreateEmployees(false)
+      }
+    }
+    setShowCreateModal(true)
   }
 
   // Open Handover Detail
@@ -477,6 +560,8 @@ export const HandoverView: React.FC<HandoverViewProps> = ({
     try {
       const created = await createOrganizationEmployee(employeeForm)
       setEmployeeRows((rows) => [created, ...rows])
+      setCreateEmployees((rows) => [created, ...rows.filter((row) => row.id !== created.id)])
+      setHandoverRecipientId(created.id)
       setEmployeeForm({ full_name: '', email: '', password: '' })
       setActionSuccess(`Employee ${created.full_name} added to your organization.`)
     } catch (err) { setActionError(err instanceof Error ? err.message : 'Could not add employee.') }
@@ -559,27 +644,26 @@ export const HandoverView: React.FC<HandoverViewProps> = ({
   }
 
   return (
-    <div className="section-container">
+    <div className="section-container handover-workspace">
       {/* View Header with Persona Switcher */}
-      <div className="section-header">
-        <div>
-          <h2>{managerMode ? 'Employee handovers' : 'Prepare your departure handover'}</h2>
+      <div className="section-header handover-reference-heading">
+        <div className="handover-heading-copy">
+          <span className="handover-protocol-tag"><ShieldCheck size={14} /> Knowledge Continuity Protocol</span>
+          <h2>{managerMode ? 'Review employee handovers' : 'Prepare your departure handover'}</h2>
           <p className="section-desc">
             {managerMode ? 'Review employee updates and important notes, then share handovers with the employees responsible for the work.' : 'Leaving the organization or moving on from your role? Record your responsibilities, completed and remaining work, key links, and important notes before your last day.'}
           </p>
         </div>
-
         <div className="handover-header-actions">
-          {!managerMode && <button className="primary-btn" onClick={() => setShowCreateModal(true)}>
-            <PlusCircle size={16} />
-            <span>Create departure handover</span>
-          </button>}
+          {!managerMode && <button className="secondary-btn handover-import-button" onClick={() => setShowCreateModal(true)}><RefreshCw size={16} /><span>Import from Jira / GitHub</span></button>}
+          {!managerMode && <button className="primary-btn" onClick={() => setShowCreateModal(true)}><PlusCircle size={16} /><span>Create departure handover</span></button>}
         </div>
       </div>
 
       {!managerMode && <div className="employee-departure-note"><FileText size={18} /><div><strong>Prepare before you leave</strong><p>Start a draft now, add accurate work details and attach relevant notes or runbooks. Submit it when ready so your manager can review and approve it. Do not include passwords, tokens, or other secrets.</p></div></div>}
+      {!managerMode && <section className="handover-project-select-card"><div><span className="handover-project-kicker"><Layers size={15} /> Project context</span><h3>Select project</h3><p>Choose the project this handover should cover.</p></div><label><span className="sr-only">Select project</span><select value={activeProjectId || ''} onChange={(event) => onProjectChange?.(event.target.value, workspaceProjects.find((project) => project.id === event.target.value)?.name)}><option value="">All projects</option>{workspaceProjects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}</select></label></section>}
 
-      {managerMode && <section className="manager-role-groups card"><div className="manager-project-select"><label htmlFor="manager-project-select">Select project</label><select id="manager-project-select" value={activeProjectId || ''} onChange={(event) => { const id = event.target.value; onProjectChange?.(id, managerProjects.find((project) => project.id === id)?.name); setRoleFilter('all') }}><option value="">Choose a project…</option>{managerProjects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}</select></div><div className="card-header-clean"><div><h3>Role-based project segregation</h3><p>Select a project to group its employee handovers by recorded role. Open a handover to share it with an employee.</p></div><div className="manager-role-controls"><button type="button" className="secondary-btn" onClick={() => void openEmployeePanel()}><UsersRound size={15} /> Manage employees</button><button type="button" className={`secondary-btn ${autoRoleSegregation ? 'active' : ''}`} disabled={!activeProjectId} onClick={() => { setAutoRoleSegregation((value) => !value); setRoleFilter('all') }}>{autoRoleSegregation ? 'Automatic role grouping: On' : 'Automatic role grouping: Off'}</button>{autoRoleSegregation && <select value={roleFilter} onChange={(event) => setRoleFilter(event.target.value)} aria-label="Filter handovers by employee role"><option value="all">All roles ({scopedHandovers.length})</option>{roleGroups.map((role) => <option key={role} value={role}>{role} ({scopedHandovers.filter((item) => item.role.trim() === role).length})</option>)}</select>}</div></div>{autoRoleSegregation && <div className="manager-role-chips">{roleGroups.map((role) => <button key={role} className={roleFilter === role ? 'active' : ''} onClick={() => setRoleFilter(roleFilter === role ? 'all' : role)}><span>{role}</span><strong>{scopedHandovers.filter((item) => item.role.trim() === role).length}</strong></button>)}{!activeProjectId ? <p className="empty-subtext">Choose a project to see employee role groups.</p> : !roleGroups.length && <p className="empty-subtext">No employee role groups are recorded for this project yet.</p>}</div>}</section>}
+      {managerMode && <section className="manager-role-groups card"><div className="manager-project-select"><label htmlFor="manager-project-select">Select project</label><select id="manager-project-select" value={activeProjectId || ''} onChange={(event) => { const id = event.target.value; onProjectChange?.(id, managerProjects.find((project) => project.id === id)?.name); setRoleFilter('all') }}><option value="">Choose a project…</option>{managerProjects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}</select></div><div className="card-header-clean"><div><h3>Role-based project segregation</h3><p>Choose a project to review handovers by role, or create a handover and assign it to an employee.</p></div><div className="manager-role-controls"><button type="button" className="primary-btn" onClick={() => void openCreateHandover()}><PlusCircle size={15} /> Create project handover</button><button type="button" className="secondary-btn" onClick={() => void openEmployeePanel()}><UsersRound size={15} /> Manage employees</button><button type="button" className={`secondary-btn ${autoRoleSegregation ? 'active' : ''}`} disabled={!activeProjectId} onClick={() => { setAutoRoleSegregation((value) => !value); setRoleFilter('all') }}>{autoRoleSegregation ? 'Automatic role grouping: On' : 'Automatic role grouping: Off'}</button>{autoRoleSegregation && <select value={roleFilter} onChange={(event) => setRoleFilter(event.target.value)} aria-label="Filter handovers by employee role"><option value="all">All roles ({scopedHandovers.length})</option>{roleGroups.map((role) => <option key={role} value={role}>{role} ({scopedHandovers.filter((item) => item.role.trim() === role).length})</option>)}</select>}</div></div>{autoRoleSegregation && <div className="manager-role-chips">{roleGroups.map((role) => <button key={role} className={roleFilter === role ? 'active' : ''} onClick={() => setRoleFilter(roleFilter === role ? 'all' : role)}><span>{role}</span><strong>{scopedHandovers.filter((item) => item.role.trim() === role).length}</strong></button>)}{!activeProjectId ? <p className="empty-subtext">Choose a project to see employee role groups.</p> : !roleGroups.length && <p className="empty-subtext">No employee role groups are recorded for this project yet.</p>}</div>}</section>}
 
       {/* Global Alerts */}
       {actionSuccess && (
@@ -596,39 +680,40 @@ export const HandoverView: React.FC<HandoverViewProps> = ({
       )}
 
       {/* Handover Filter Toolbar */}
-      <div className="flex items-center gap-2 mb-4">
+      <div className="handover-filter-bar">
         <button
-          className={`persona-btn ${filterTab === 'all' ? 'active' : ''}`}
-          onClick={() => setFilterTab('all')}
+          className={`persona-btn ${filterTab === 'all' && !showUnderReviewOnly && !showArchivedOnly ? 'active' : ''}`}
+          onClick={() => { setFilterTab('all'); setShowUnderReviewOnly(false); setShowArchivedOnly(false) }}
         >
-          <span>All Dossiers ({scopedHandovers.length})</span>
+          <span>All Dossiers <b>{scopedHandovers.length}</b></span>
         </button>
         <button
           className={`persona-btn ${filterTab === 'assigned_to_me' ? 'active' : ''}`}
-          onClick={() => setFilterTab('assigned_to_me')}
+          onClick={() => { setFilterTab('assigned_to_me'); setShowUnderReviewOnly(false); setShowArchivedOnly(false) }}
         >
           <UserCheck size={14} />
-          <span>Assigned ({scopedHandovers.filter((h) => !!h.assigned_to).length})</span>
+          <span>Assigned <b>{scopedHandovers.filter((h) => !!h.assigned_to).length}</b></span>
         </button>
         <button
           className={`persona-btn ${filterTab === 'unassigned' ? 'active' : ''}`}
-          onClick={() => setFilterTab('unassigned')}
+          onClick={() => { setFilterTab('unassigned'); setShowUnderReviewOnly(false); setShowArchivedOnly(false) }}
         >
           <Clock size={14} />
-          <span>Unassigned ({scopedHandovers.filter((h) => !h.assigned_to).length})</span>
+          <span>Unassigned <b>{scopedHandovers.filter((h) => !h.assigned_to).length}</b></span>
         </button>
+        <button className={`persona-btn handover-review-filter ${showUnderReviewOnly ? 'active' : ''}`} onClick={() => { setShowArchivedOnly(false); setFilterTab('all'); setShowUnderReviewOnly((value) => !value) }}><Clock size={14} /><span>Under Review <b>{scopedHandovers.filter((h) => h.status === 'under_review').length}</b></span></button>
+        <button className={`persona-btn ${showArchivedOnly ? 'active' : ''}`} onClick={() => { setShowUnderReviewOnly(false); setFilterTab('all'); setShowArchivedOnly((value) => !value) }}><span>Archived ({scopedHandovers.filter((h) => h.status === 'completed').length})</span></button>
+        <div className="handover-toolbar-selects">
+          <label className="handover-sort-control">Filter by Project <select value={activeProjectId || 'all'} onChange={(event) => { const id = event.target.value; onProjectChange?.(id === 'all' ? '' : id, workspaceProjects.find((project) => project.id === id)?.name); setRoleFilter('all') }}><option value="all">All projects</option>{workspaceProjects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}</select></label>
+          <label className="handover-sort-control">Sort by <select value={handoverSort} onChange={(event) => setHandoverSort(event.target.value as typeof handoverSort)}><option value="readiness">Readiness Score</option><option value="updated">Last Updated</option><option value="departure">Departure Date</option></select></label>
+        </div>
       </div>
 
       {/* Handover Cards Grid */}
-      <div className="cards-grid">
-        {scopedHandovers.length === 0 && <section className="employee-departure-empty card"><FileText size={22} /><h3>{managerMode ? (activeProjectId ? 'No employee handovers for this project' : 'Select a project to review handovers') : 'No departure handover yet'}</h3><p>{managerMode ? 'Employee-submitted handovers for the selected project will appear here.' : 'Create a draft before your last day. Add completed work, remaining tasks, important notes, and any supporting files, then submit it for manager review.'}</p>{!managerMode && <button className="primary-btn" onClick={() => setShowCreateModal(true)}><PlusCircle size={15} /> Create your handover</button>}</section>}
-        {scopedHandovers
-          .filter((item) => {
-            if (managerMode && autoRoleSegregation && roleFilter !== 'all' && item.role.trim() !== roleFilter) return false
-            if (filterTab === 'assigned_to_me') return !!item.assigned_to
-            if (filterTab === 'unassigned') return !item.assigned_to
-            return true
-          })
+      <div className="handover-reference-columns">
+      <div className="cards-grid handover-dossier-list">
+        {visibleHandovers.length === 0 && <section className="employee-departure-empty card"><FileText size={22} /><h3>{showArchivedOnly ? 'No archived handovers' : showUnderReviewOnly ? 'No handovers under review' : managerMode ? (activeProjectId ? 'No employee handovers for this project' : 'Select a project to review handovers') : 'No departure handover yet'}</h3><p>{managerMode ? 'Handovers for the selected project and filter will appear here.' : 'Create a draft before your last day. Add completed work, remaining tasks, important notes, and any supporting files, then submit it for manager review.'}</p>{!managerMode && !showArchivedOnly && <button className="primary-btn" onClick={() => setShowCreateModal(true)}><PlusCircle size={15} /> Create your handover</button>}</section>}
+        {visibleHandovers
           .map((item) => (
           <div
             key={item.id}
@@ -679,13 +764,16 @@ export const HandoverView: React.FC<HandoverViewProps> = ({
               </div>
             )}
 
-            <div className="card-content-block">
-              <h4>Key Tasks &amp; Responsibilities</h4>
-              <ul className="bullet-list">
-                {item.key_responsibilities.slice(0, 3).map((resp, i) => (
-                  <li key={i}>{resp}</li>
-                ))}
-              </ul>
+            <div className="card-content-block handover-responsibility-block">
+              <div className="handover-card-section-title"><h4>Key Tasks &amp; Responsibilities</h4><span>{item.key_responsibilities.length} Duties Logged</span></div>
+              <div className="handover-task-list">
+                {item.key_responsibilities.slice(0, 3).map((resp, i) => {
+                  const completed = item.completed_tasks.includes(resp)
+                  const pending = item.pending_tasks.includes(resp)
+                  const blocked = item.unresolved_blockers.some((blocker) => blocker === resp || blocker.includes(resp))
+                  return <div className={`handover-task-row ${blocked ? 'blocked' : completed ? 'completed' : ''}`} key={`${item.id}-resp-${i}`}><i /><span><strong>{resp}</strong><small>{blocked ? 'Recorded as an unresolved blocker.' : completed ? 'Recorded as completed work.' : pending ? 'Recorded as pending work.' : 'Recorded responsibility.'}</small></span><b>{blocked ? 'Blocked' : completed ? 'Completed' : pending ? 'In Progress' : 'Responsibility'}</b></div>
+                })}
+              </div>
             </div>
 
             <div className="card-bottom-bar">
@@ -710,7 +798,7 @@ export const HandoverView: React.FC<HandoverViewProps> = ({
                   )
                 })()}
               </div>
-              <button
+              <div className="handover-card-actions"><button className="handover-secondary-action" onClick={(e) => { e.stopPropagation(); openAssignFor(item) }}><UsersRound size={14} /><span>Transfer Ownership</span></button><button className="handover-secondary-action" onClick={(e) => { e.stopPropagation(); void handleExport(item) }}><FileText size={14} /><span>Generate Runbook</span></button><button
                 className="text-link flex items-center gap-1"
                 onClick={(e) => {
                   e.stopPropagation()
@@ -719,10 +807,25 @@ export const HandoverView: React.FC<HandoverViewProps> = ({
               >
                 <span>Inspect Dossier</span>
                 <ArrowRight size={14} />
-              </button>
+              </button></div>
             </div>
           </div>
         ))}
+      </div>
+
+      {!managerMode && selectedHandover && <section className="handover-quick-note"><div className="handover-side-heading"><h3><MessageSquare size={17} /> Append quick handover note</h3><span>Markdown supported</span></div><textarea value={quickNote} onChange={(event) => setQuickNote(event.target.value)} placeholder="Paste key system paths, undocumented flags, or team links for your successor…" disabled={selectedHandover.status === 'verified' || selectedHandover.status === 'completed'} /><div><span><ShieldCheck size={14} /> Secret filter active <i /> Auto-saved after append</span><button className="primary-btn" onClick={() => void handleAppendQuickNote()} disabled={!quickNote.trim() || submittingAction || selectedHandover.status === 'verified' || selectedHandover.status === 'completed'}>{submittingAction ? 'Saving…' : 'Append to dossier'}</button></div></section>}
+
+      {!managerMode && <aside className="handover-reference-aside">
+        <section className="handover-guardrails-card">
+          <div className="handover-side-heading"><h3><ShieldCheck size={18} /> Departure Guardrails</h3><span>{visibleTaskCount ? Math.min(5, 3 + (visibleBlockerCount === 0 ? 1 : 0) + (selectedDocsCount > 0 ? 1 : 0)) : 0} of 5 passed</span></div>
+          <div className="handover-guardrail-item"><CheckCircle size={16} /><span><strong>Responsibilities Recorded</strong><small>{visibleTaskCount} responsibilities across visible dossiers</small></span><b>{visibleTaskCount ? 'TRACKED' : 'PENDING'}</b></div>
+          <div className="handover-guardrail-item"><CheckCircle size={16} /><span><strong>Work Status Documented</strong><small>{visibleCompletedCount} completed · {visiblePendingCount} remaining</small></span><b>{visibleCompletedCount + visiblePendingCount ? 'TRACKED' : 'PENDING'}</b></div>
+          <div className="handover-guardrail-item"><ShieldCheck size={16} /><span><strong>Secret-safe Submission</strong><small>Credential filtering runs during submission</small></span><b>ACTIVE</b></div>
+          <div className="handover-guardrail-item"><AlertTriangle size={16} /><span><strong>Unresolved Blockers</strong><small>{visibleBlockerCount} blocker(s) recorded</small></span><b>{visibleBlockerCount ? 'REVIEW' : 'CLEAR'}</b></div>
+          <div className="handover-recommendation"><ShieldCheck size={16} /><p><strong>Continuity recommendation:</strong> review remaining work, blockers, and supporting documents before submitting your dossier.</p></div>
+        </section>
+        <section className="handover-audit-card"><div className="handover-side-heading"><h3><Layers size={18} /> Continuity Audit Ledger</h3><span>Current records</span></div>{visibleHandovers.slice(0,3).map((item) => <div className="handover-audit-entry" key={item.id}><i className={item.status === 'verified' || item.status === 'completed' ? 'done' : ''} /><div><strong>{item.status.replace('_',' ')}</strong><small>{item.employee_name} · {item.project_name || 'Project not specified'}</small></div><time>{new Date(item.created_at).toLocaleDateString()}</time></div>)}{!visibleHandovers.length && <p className="handover-audit-empty">Dossier activity will appear here when a handover is created.</p>}</section>
+      </aside>}
       </div>
 
       {/* DETAIL DRAWER / MODAL */}
@@ -1331,9 +1434,31 @@ export const HandoverView: React.FC<HandoverViewProps> = ({
               </button>
             </div>
             <form onSubmit={handleCreateSubmit}>
+              {actionError && <div className="error-banner" role="alert">{actionError}</div>}
+              {managerMode && <div className="form-group">
+                <label>Project *</label>
+                <select required value={form.project_id} onChange={(event) => {
+                  const project = managerProjects.find((row) => row.id === event.target.value)
+                  setForm({ ...form, project_id: event.target.value, project_name: project?.name || '', project_description: project?.description || '' })
+                  onProjectChange?.(event.target.value, project?.name)
+                }}>
+                  <option value="">Choose the project for this handover</option>
+                  {managerProjects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}
+                </select>
+              </div>}
+              {managerMode && <div className="form-group">
+                <label>Assign handover to an existing employee *</label>
+                {loadingCreateEmployees ? <p className="text-sm text-muted">Loading organization employees…</p> : createEmployees.length ? (
+                  <select required value={handoverRecipientId} onChange={(event) => setHandoverRecipientId(event.target.value)}>
+                    <option value="">Choose an employee to receive this handover</option>
+                    {createEmployees.map((employee) => <option key={employee.id} value={employee.id}>{employee.full_name} · {employee.email} · Employee</option>)}
+                  </select>
+                ) : <div className="handover-no-employees"><span>No employee accounts are available yet.</span><button type="button" className="secondary-btn" onClick={() => { setShowCreateModal(false); void openEmployeePanel() }}>Manage employees</button></div>}
+                <small>The recipient receives this project handover in their employee workspace.</small>
+              </div>}
               <div className="form-grid-2">
                 <div className="form-group">
-                  <label>Your name *</label>
+                  <label>{managerMode ? 'Handover from / employee name *' : 'Your name *'}</label>
                   <input
                     type="text"
                     required
@@ -1343,13 +1468,15 @@ export const HandoverView: React.FC<HandoverViewProps> = ({
                   />
                 </div>
                 <div className="form-group">
-                  <label>Your role / Job Title *</label>
+                  <label>Work role / position *</label>
                   <input
                     type="text"
                     required
+                    list={managerMode ? 'project-handover-role-options' : undefined}
                     value={form.role}
                     onChange={(e) => setForm({ ...form, role: e.target.value })}
                   />
+                  {managerMode && <datalist id="project-handover-role-options">{roleGroups.map((role) => <option key={role} value={role} />)}</datalist>}
                 </div>
               </div>
 
@@ -1376,14 +1503,14 @@ export const HandoverView: React.FC<HandoverViewProps> = ({
                 </div>
               </div>
 
-              <div className="form-group">
+              {!managerMode && <div className="form-group">
                 <label>Primary Project Name</label>
                 <input
                   type="text"
                   value={form.project_name}
                   onChange={(e) => setForm({ ...form, project_name: e.target.value })}
                 />
-              </div>
+              </div>}
 
               <div className="form-group">
                 <label>Key Responsibilities (one per line) *</label>

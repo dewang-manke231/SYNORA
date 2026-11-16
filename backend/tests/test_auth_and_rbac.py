@@ -100,6 +100,37 @@ def test_auth_registration_validation(unauthed_client: TestClient):
     assert "already exists" in res_dup.json()["detail"]
 
 
+def test_self_registration_cannot_join_existing_tenant_by_name(unauthed_client: TestClient, db_session: Session):
+    suffix = str(time.time_ns())
+    tokens = []
+    for name, email in (("Judge A", f"judge-a-{suffix}@example.test"), ("Judge B", f"judge-b-{suffix}@example.test")):
+        response = unauthed_client.post("/api/v1/auth/register", json={
+            "email": email,
+            "password": "IndependentJudgePass123!",
+            "full_name": name,
+            "organization_name": "Same Public Company Name",
+        })
+        assert response.status_code == 201, response.text
+        tokens.append(response.json())
+
+    first_org = tokens[0]["user"]["organization_id"]
+    second_org = tokens[1]["user"]["organization_id"]
+    assert first_org != second_org
+    project = Project(
+        id=f"prj-judge-isolation-{suffix[-12:]}",
+        organization_id=first_org,
+        name="Judge A private project",
+        slug=f"judge-a-private-{suffix[-12:]}",
+    )
+    db_session.add(project)
+    db_session.commit()
+
+    headers = {"Authorization": f"Bearer {tokens[0]['access_token']}"}
+    assert unauthed_client.get(f"/api/v1/projects/{project.id}", headers=headers).status_code == 200
+    headers = {"Authorization": f"Bearer {tokens[1]['access_token']}"}
+    assert unauthed_client.get(f"/api/v1/projects/{project.id}", headers=headers).status_code == 403
+
+
 def test_auth_login_lifecycle(unauthed_client: TestClient, db_session: Session):
     """Verifies authenticating with bcrypt-hashed credentials and rejection of bad credentials."""
     suffix = str(int(time.time() * 1000))

@@ -1,997 +1,377 @@
-import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react'
-import type {
-  KnowledgeGapItem,
-  ProjectCoverageDetail,
-  RadarOverview,
-  DocumentItem,
-  ProjectRecord,
-} from '../types'
-import {
-  ShieldAlert,
-  AlertTriangle,
-  CheckCircle2,
-  RefreshCw,
-  Search,
-  Layers,
-  Info,
-  Check,
-  X,
-  FileText,
-  UserCheck,
-  Compass,
-  AlertCircle,
-  HelpCircle,
-  Target,
-  FolderKanban,
-} from 'lucide-react'
-import {
-  fetchRadarOverview,
-  fetchProjects,
-  fetchRadarRisks,
-  triggerRadarScan,
-  remediateRadarRisk,
-  fetchDocuments,
-} from '../services/api'
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Activity, AlertTriangle, Boxes, Check, CheckCircle2, CircleDot, Clock3, Cpu, Database, FileText, FileWarning, GitBranch, Layers3, Network, Play, Radio, RefreshCw, ScanLine, Search, Shield, UserCheck, Users, X } from 'lucide-react'
+import type { DocumentItem, HandoverItem, KnowledgeGapItem, KnowledgeNode, ProjectRecord, RadarOverview } from '../types'
+import { fetchDocuments, fetchHandovers, fetchKnowledgeNodes, fetchProjects, fetchRadarOverview, fetchRadarRisks, remediateRadarRisk, triggerRadarScan } from '../services/api'
+import type { RadarTarget } from './LiveRadarScene'
 
-export const RadarView: React.FC<{ projectId?: string }> = ({ projectId }) => {
+const LiveRadarScene = lazy(() => import('./LiveRadarScene').then((module) => ({ default: module.LiveRadarScene })))
+
+type MissingFile = { filename: string; reason: string; priority: 'High' | 'Medium' }
+type ScanSummary = { newFindings: number; coverage: number; indexedFiles: number; at: string }
+type StatusFilter = 'open' | 'resolved' | 'all'
+type ScanMode = 'realtime' | 'deep'
+type FeedItem = { id: string; kind: string; severity: string; title: string; detail: string; time: string }
+
+const SEVERITY_ORDER = ['critical', 'high', 'medium', 'low']
+const RADAR_MARKS = Array.from({ length: 72 }, (_, index) => {
+  const angle = (index / 72) * Math.PI * 2 - Math.PI / 2
+  const inner = index % 6 === 0 ? 207 : index % 3 === 0 ? 211 : 215
+  return { x1: 250 + Math.cos(angle) * inner, y1: 250 + Math.sin(angle) * inner, x2: 250 + Math.cos(angle) * 221, y2: 250 + Math.sin(angle) * 221 }
+})
+
+const findMissingFiles = (documents: DocumentItem[]): MissingFile[] => {
+  if (!documents.length) return []
+  const names = documents.map((document) => {
+    const sourceName = document.metadata_tags?.original_filename || document.filename
+    return String(sourceName).replaceAll('\\', '/').split('/').pop()?.toLowerCase() || ''
+  })
+  const missing: MissingFile[] = []
+  if (!names.some((name) => /^readme(?:\.[^.]*)?$/.test(name))) {
+    missing.push({ filename: 'README.md', reason: 'No project overview was found in the indexed files.', priority: 'Medium' })
+  }
+
+  const lockChecks: Array<{ manifests: string[]; locks: string[]; label: string }> = [
+    { manifests: ['package.json'], locks: ['package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'bun.lock', 'bun.lockb'], label: 'JavaScript' },
+    { manifests: ['cargo.toml'], locks: ['cargo.lock'], label: 'Rust' },
+    { manifests: ['go.mod'], locks: ['go.sum'], label: 'Go' },
+    { manifests: ['composer.json'], locks: ['composer.lock'], label: 'PHP' },
+    { manifests: ['gemfile'], locks: ['gemfile.lock'], label: 'Ruby' },
+    { manifests: ['pipfile'], locks: ['pipfile.lock'], label: 'Pipenv' },
+    { manifests: ['pyproject.toml'], locks: ['poetry.lock', 'uv.lock'], label: 'Python' },
+  ]
+  for (const check of lockChecks) {
+    if (names.some((name) => check.manifests.includes(name)) && !names.some((name) => check.locks.includes(name))) {
+      missing.push({ filename: `${check.label} dependency lockfile`, reason: `A ${check.label} dependency manifest is indexed, but no supported lockfile was found.`, priority: 'High' })
+    }
+  }
+  return missing
+}
+
+const severityRank = (value: string) => Math.max(0, SEVERITY_ORDER.indexOf(value.toLowerCase()))
+const formatTime = (value?: string | null) => value ? new Date(value).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '—'
+
+function CoverageRing({ value }: { value?: number }) {
+  const bounded = Math.max(0, Math.min(100, value ?? 0))
+  const circumference = 2 * Math.PI * 39
+  return <div className="radar-coverage-ring" aria-label={value == null ? 'Coverage unavailable' : `${Math.round(bounded)} percent coverage`}>
+    <svg viewBox="0 0 100 100" aria-hidden="true"><circle className="track" cx="50" cy="50" r="39" /><circle className="value" cx="50" cy="50" r="39" strokeDasharray={`${circumference * bounded / 100} ${circumference}`} /></svg>
+    <div><strong>{value == null ? '—' : `${Math.round(bounded)}%`}</strong><span>COVERAGE</span></div>
+  </div>
+}
+
+function KnowledgeGlobe({ nodes }: { nodes: KnowledgeNode[] }) {
+  const points = useMemo(() => nodes.slice(0, 14).map((node, index) => {
+    let hash = 2166136261
+    for (let i = 0; i < node.id.length; i += 1) hash = Math.imul(hash ^ node.id.charCodeAt(i), 16777619)
+    const angle = ((hash >>> 0) % 360) * Math.PI / 180
+    const radius = 20 + ((hash >>> 8) % 48)
+    return { id: node.id, label: node.label, x: 120 + Math.cos(angle) * radius, y: 100 + Math.sin(angle) * radius * 0.82, index }
+  }), [nodes])
+  return <div className="radar-globe-wrap" aria-label={`Knowledge topology globe with ${nodes.length} indexed graph entities`}>
+    <svg viewBox="0 0 240 200" role="img" aria-label="Schematic holographic view of indexed knowledge graph entities">
+      <defs><radialGradient id="radar-globe-fill"><stop offset="0" stopColor="#0c4440" stopOpacity=".62" /><stop offset="1" stopColor="#031514" stopOpacity=".2" /></radialGradient><clipPath id="radar-globe-clip"><circle cx="120" cy="100" r="69" /></clipPath></defs>
+      <ellipse className="radar-globe-orbit orbit-a" cx="120" cy="100" rx="100" ry="28" />
+      <ellipse className="radar-globe-orbit orbit-b" cx="120" cy="100" rx="96" ry="39" transform="rotate(-34 120 100)" />
+      <circle className="radar-globe-body" cx="120" cy="100" r="69" fill="url(#radar-globe-fill)" />
+      <g className="radar-globe-surface" clipPath="url(#radar-globe-clip)">
+        <g className="radar-globe-grid">
+          <ellipse cx="120" cy="100" rx="27" ry="69" /><ellipse cx="120" cy="100" rx="49" ry="69" />
+          <ellipse cx="120" cy="100" rx="69" ry="24" /><ellipse cx="120" cy="100" rx="69" ry="47" />
+          <path d="M51 100h138M120 31v138" />
+          {points.slice(1).map((point, index) => <line key={`${point.id}-edge`} x1={points[index].x} y1={points[index].y} x2={point.x} y2={point.y} />)}
+        </g>
+        {points.map((point) => <g key={point.id} className="radar-globe-node" style={{ animationDelay: `${point.index * 110}ms` }}><circle cx={point.x} cy={point.y} r="5" /><circle className="halo" cx={point.x} cy={point.y} r="9" /></g>)}
+      </g>
+      <path className="radar-globe-scanline" d="M53 77h134" />
+    </svg>
+    <div className="radar-globe-caption"><span>KNOWLEDGE TOPOLOGY</span><strong>{nodes.length.toLocaleString()} <small>entities</small></strong></div>
+  </div>
+}
+
+export const RadarView: React.FC<{ projectId?: string; onOpenProjects?: (projectId: string, projectName: string) => void }> = ({ projectId, onOpenProjects }) => {
   const [overview, setOverview] = useState<RadarOverview | null>(null)
   const [risks, setRisks] = useState<KnowledgeGapItem[]>([])
+  const [projects, setProjects] = useState<ProjectRecord[]>([])
+  const [documents, setDocuments] = useState<DocumentItem[]>([])
+  const [knowledgeNodes, setKnowledgeNodes] = useState<KnowledgeNode[]>([])
+  const [handovers, setHandovers] = useState<HandoverItem[]>([])
+  const [selectedProject, setSelectedProject] = useState(projectId || '')
   const [loading, setLoading] = useState(true)
   const [scanning, setScanning] = useState(false)
-  const [scanningProjectId, setScanningProjectId] = useState<string | null>(null)
-  const [error, setError] = useState<string | null>(null)
-  const [successMessage, setSuccessMessage] = useState<string | null>(null)
-  const [projectDocuments, setProjectDocuments] = useState<DocumentItem[]>([])
-  const [projects, setProjects] = useState<ProjectRecord[]>([])
-  const radarRequestRef = useRef(0)
-  const [activatedProjectId, setActivatedProjectId] = useState('')
-
-  // Filters
-  const [selectedProject, setSelectedProject] = useState<string>(projectId || '')
-  const [selectedSeverity, setSelectedSeverity] = useState<string>('all')
-  const [selectedGapType, setSelectedGapType] = useState<string>('all')
-  const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'resolved'>('active')
-  const [searchQuery, setSearchQuery] = useState<string>('')
-
-  // Modals
+  const [scanMode, setScanMode] = useState<ScanMode>('realtime')
+  const [scannedProjectId, setScannedProjectId] = useState('')
+  const [scanSummary, setScanSummary] = useState<ScanSummary | null>(null)
+  const [lastScanAt, setLastScanAt] = useState('')
+  const [error, setError] = useState('')
+  const [successMessage, setSuccessMessage] = useState('')
+  const [query, setQuery] = useState('')
+  const [severity, setSeverity] = useState('all')
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>('open')
   const [resolvingRisk, setResolvingRisk] = useState<KnowledgeGapItem | null>(null)
-  const [resolverName, setResolverName] = useState('Marcus Vance (Staff Architect)')
+  const [resolverName, setResolverName] = useState('Workspace Manager')
   const [resolutionNotes, setResolutionNotes] = useState('')
   const [submittingResolution, setSubmittingResolution] = useState(false)
+  const scopeRequestId = useRef(0)
 
-  const [explainingProject, setExplainingProject] = useState<ProjectCoverageDetail | null>(null)
-
-  // Load initial data
-  const loadRadarData = useCallback(async (projectFilter = '') => {
-    const requestId = ++radarRequestRef.current
+  const refreshRadarData = useCallback(async (targetProjectId: string) => {
+    const requestId = ++scopeRequestId.current
+    if (!targetProjectId) {
+      setOverview(null)
+      setRisks([])
+      setDocuments([])
+      setKnowledgeNodes([])
+      setHandovers([])
+      setLoading(false)
+      return
+    }
     setLoading(true)
-    setError(null)
-    const [overviewResult, risksResult] = await Promise.allSettled([
-      fetchRadarOverview(projectFilter || undefined),
-      fetchRadarRisks(projectFilter ? { project_id: projectFilter } : undefined),
+    const [overviewResult, riskResult, documentResult, nodeResult, handoverResult] = await Promise.allSettled([
+      fetchRadarOverview(targetProjectId),
+      fetchRadarRisks({ project_id: targetProjectId }),
+      fetchDocuments({ project_id: targetProjectId }),
+      fetchKnowledgeNodes({ project_id: targetProjectId }),
+      fetchHandovers(),
     ])
-    if (requestId !== radarRequestRef.current) return
+    if (requestId !== scopeRequestId.current) return
     const errors: string[] = []
     if (overviewResult.status === 'fulfilled') setOverview(overviewResult.value)
-    else errors.push(overviewResult.reason instanceof Error ? overviewResult.reason.message : 'Coverage summary could not load.')
-    if (risksResult.status === 'fulfilled') setRisks(risksResult.value)
-    else errors.push(risksResult.reason instanceof Error ? risksResult.reason.message : 'Radar findings could not load.')
-    if (errors.length) setError(errors.join(' '))
+    else errors.push(overviewResult.reason instanceof Error ? overviewResult.reason.message : 'Coverage could not be loaded.')
+    if (riskResult.status === 'fulfilled') setRisks(riskResult.value)
+    else errors.push(riskResult.reason instanceof Error ? riskResult.reason.message : 'Findings could not be loaded.')
+    if (documentResult.status === 'fulfilled') setDocuments(documentResult.value)
+    else errors.push(documentResult.reason instanceof Error ? documentResult.reason.message : 'Project inventory could not be loaded.')
+    if (nodeResult.status === 'fulfilled') setKnowledgeNodes(nodeResult.value)
+    else setKnowledgeNodes([])
+    if (handoverResult.status === 'fulfilled') setHandovers(handoverResult.value.filter((handover) => handover.project_id === targetProjectId))
+    else setHandovers([])
+    setError(errors.join(' '))
     setLoading(false)
   }, [])
 
   useEffect(() => {
-    fetchProjects().then(setProjects).catch((err) => setError(err instanceof Error ? err.message : 'Project list could not load.'))
+    fetchProjects().then(setProjects).catch((cause: unknown) => setError(cause instanceof Error ? cause.message : 'Projects could not be loaded.'))
   }, [])
 
   useEffect(() => {
     setSelectedProject(projectId || '')
-    setActivatedProjectId('')
-    loadRadarData(projectId || '')
-  }, [projectId, loadRadarData])
+    setScannedProjectId('')
+    setScanSummary(null)
+    setLastScanAt('')
+    void refreshRadarData(projectId || '')
+  }, [projectId, refreshRadarData])
 
-  // Auto-dismiss notification after 5s
-  useEffect(() => {
-    if (successMessage) {
-      const timer = setTimeout(() => setSuccessMessage(null), 5000)
-      return () => clearTimeout(timer)
-    }
-  }, [successMessage])
+  const selectedCoverage = overview?.projects.find((project) => project.id === selectedProject)
+  const selectedProjectRecord = projects.find((project) => project.id === selectedProject)
+  const selectedProjectName = selectedProjectRecord?.name || selectedCoverage?.name || ''
+  const coverage = scanSummary?.coverage ?? selectedCoverage?.knowledge_coverage_score
+  const missingFiles = useMemo(() => findMissingFiles(documents), [documents])
+  const projectRisks = useMemo(() => risks.filter((risk) => risk.project_id === selectedProject), [risks, selectedProject])
+  const openRisks = projectRisks.filter((risk) => !risk.is_resolved)
+  const openCount = openRisks.length
+  const resolvedCount = projectRisks.length - openCount
+  const detections = useMemo<RadarTarget[]>(() => scannedProjectId !== selectedProject ? [] : [
+    ...openRisks.map((risk) => ({ id: risk.id, label: risk.module_name, severity: risk.severity })),
+    ...missingFiles.map((file) => ({ id: `file-${selectedProject}-${file.filename}`, label: file.filename, severity: file.priority.toLowerCase() })),
+  ], [scannedProjectId, selectedProject, openRisks, missingFiles])
+  const targetTotal = detections.length
+  const severityCounts = useMemo(() => Object.fromEntries(SEVERITY_ORDER.map((level) => [level, detections.filter((detection) => detection.severity.toLowerCase() === level).length])) as Record<string, number>, [detections])
+  const riskDonut = useMemo(() => {
+    if (!targetTotal) return 'conic-gradient(rgba(0,245,233,.18) 0 100%)'
+    const total = Math.max(1, targetTotal)
+    const stops = SEVERITY_ORDER.map((level) => severityCounts[level])
+    const colors = ['#ff4d57', '#ff7b56', '#ffb547', '#00f5e9']
+    let end = 0
+    const parts = stops.map((count, index) => {
+      const start = end
+      end += count / total * 100
+      return `${colors[index]} ${start}% ${end}%`
+    })
+    return `conic-gradient(${parts.join(', ')})`
+  }, [severityCounts, targetTotal])
+  const highRiskShare = targetTotal ? Math.round(((severityCounts.critical + severityCounts.high) / targetTotal) * 100) : null
+  const filteredRisks = useMemo(() => projectRisks.filter((risk) => {
+    if (statusFilter === 'open' && risk.is_resolved) return false
+    if (statusFilter === 'resolved' && !risk.is_resolved) return false
+    if (severity !== 'all' && risk.severity.toLowerCase() !== severity) return false
+    const text = `${risk.module_name} ${risk.gap_type} ${risk.description} ${risk.recommended_remediation || ''}`.toLowerCase()
+    return text.includes(query.trim().toLowerCase())
+  }), [projectRisks, statusFilter, severity, query])
 
-  // Trigger continuous scan
-  const handleScan = async (targetProjectId = selectedProject) => {
-    if (!targetProjectId) {
-      setError('Select a project before activating Knowledge Loss Radar.')
-      return
-    }
-    setScanningProjectId(targetProjectId)
-    setScanning(true)
-    setError(null)
-    try {
-      const result = await triggerRadarScan({
-        project_id: targetProjectId,
-        actor_name: 'Radar Continuous Observer',
-      })
-      setSuccessMessage(
-        result.message || `Scan completed successfully. Active score: ${result.coverage_score}%`
-      )
-      const refreshedData = await Promise.all([
-        loadRadarData(targetProjectId),
-        fetchDocuments({ project_id: targetProjectId }),
-      ])
-      const documents = refreshedData[1]
-      setProjectDocuments(documents)
-      setActivatedProjectId(targetProjectId)
-    } catch (err: any) {
-      console.error('Scan failed', err)
-      setError(err.message || 'Radar scan failed.')
-    } finally {
-      setScanning(false)
-      setScanningProjectId(null)
-    }
-  }
+  const feedItems = useMemo<FeedItem[]>(() => {
+    if (scannedProjectId !== selectedProject) return []
+    const items: FeedItem[] = []
+    if (lastScanAt) items.push({ id: 'last-scan', kind: 'Process update', severity: 'low', title: 'Project scan completed', detail: `${scanSummary?.indexedFiles ?? documents.length} indexed artifacts checked`, time: lastScanAt })
+    for (const file of missingFiles) items.push({ id: `missing-${file.filename}`, kind: 'Missing artifact', severity: file.priority.toLowerCase(), title: file.filename, detail: file.reason, time: lastScanAt })
+    for (const risk of openRisks) items.push({ id: risk.id, kind: risk.gap_type.replaceAll('_', ' ').toLowerCase(), severity: risk.severity, title: risk.module_name, detail: risk.description, time: risk.detected_at })
+    return items.sort((a, b) => severityRank(a.severity) - severityRank(b.severity) || b.time.localeCompare(a.time)).slice(0, 8)
+  }, [scannedProjectId, selectedProject, lastScanAt, scanSummary, documents.length, missingFiles, openRisks])
 
   const chooseProject = (id: string) => {
     setSelectedProject(id)
-    setActivatedProjectId('')
-    setProjectDocuments([])
-    setError(null)
-    void loadRadarData(id)
+    setScannedProjectId('')
+    setScanSummary(null)
+    setLastScanAt('')
+    setError('')
+    setSuccessMessage('')
+    void refreshRadarData(id)
   }
 
-  // Handle risk remediation submission
-  const handleConfirmResolution = async (e: React.FormEvent) => {
-    e.preventDefault()
-    if (!resolvingRisk) return
-
-    setSubmittingResolution(true)
+  const handleScan = async () => {
+    if (!selectedProject || scanning) return
+    const targetProjectId = selectedProject
+    setScanning(true)
+    setError('')
+    setSuccessMessage('')
+    setScanSummary(null)
     try {
-      const res = await remediateRadarRisk(resolvingRisk.id, {
-        action: 'resolve',
-        actor_name: resolverName,
-        notes: resolutionNotes || 'Remediated and verified against production standards.',
-      })
+      const startedAt = Date.now()
+      const result = await triggerRadarScan({ project_id: targetProjectId, actor_name: 'Knowledge Loss Radar' })
+      const [freshDocuments, deepNodes, deepHandovers] = await Promise.all([
+        fetchDocuments({ project_id: targetProjectId }),
+        scanMode === 'deep' ? fetchKnowledgeNodes({ project_id: targetProjectId }) : Promise.resolve(knowledgeNodes),
+        scanMode === 'deep' ? fetchHandovers() : Promise.resolve(handovers),
+        new Promise<void>((resolve) => window.setTimeout(resolve, Math.max(0, 1150 - (Date.now() - startedAt)))),
+      ])
+      if (scanMode === 'deep') {
+        setKnowledgeNodes(deepNodes)
+        setHandovers(deepHandovers.filter((handover) => handover.project_id === targetProjectId))
+      }
+      setDocuments(freshDocuments)
+      await refreshRadarData(targetProjectId)
+      const finishedAt = new Date().toISOString()
+      setScannedProjectId(targetProjectId)
+      setLastScanAt(finishedAt)
+      setScanSummary({ newFindings: result.new_gaps_created, coverage: result.coverage_score, indexedFiles: freshDocuments.length, at: finishedAt })
+      setSuccessMessage(result.message || 'Project scan completed.')
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Radar scan failed. Please try again.')
+    } finally {
+      setScanning(false)
+    }
+  }
 
-      setSuccessMessage(res.message || 'Risk resolved successfully.')
+  const handleResolve = async (event: React.FormEvent) => {
+    event.preventDefault()
+    if (!resolvingRisk) return
+    setSubmittingResolution(true)
+    setError('')
+    try {
+      const response = await remediateRadarRisk(resolvingRisk.id, {
+        action: 'resolve',
+        actor_name: resolverName.trim() || 'Workspace Manager',
+        notes: resolutionNotes.trim() || 'Reviewed and addressed in Knowledge Loss Radar.',
+      })
+      setSuccessMessage(response.message)
       setResolvingRisk(null)
       setResolutionNotes('')
-      await loadRadarData(selectedProject)
-    } catch (err: any) {
-      console.error('Remediation failed', err)
-      setError(err.message || 'Failed to resolve risk.')
+      await refreshRadarData(selectedProject)
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Could not update this finding.')
     } finally {
       setSubmittingResolution(false)
     }
   }
 
-  // Filtered risks
-  const filteredRisks = useMemo(() => {
-    return risks.filter((r) => {
-      if (selectedProject && selectedProject !== 'all' && r.project_id !== selectedProject) return false
-      if (selectedSeverity !== 'all' && r.severity.toLowerCase() !== selectedSeverity.toLowerCase()) return false
-      if (selectedGapType !== 'all' && r.gap_type !== selectedGapType) return false
-      if (statusFilter === 'active' && r.is_resolved) return false
-      if (statusFilter === 'resolved' && !r.is_resolved) return false
-      if (searchQuery.trim()) {
-        const q = searchQuery.toLowerCase()
-        const matchModule = r.module_name.toLowerCase().includes(q)
-        const matchDesc = r.description.toLowerCase().includes(q)
-        const matchRemediation = (r.recommended_remediation || '').toLowerCase().includes(q)
-        if (!matchModule && !matchDesc && !matchRemediation) return false
-      }
-      return true
-    })
-  }, [risks, selectedProject, selectedSeverity, selectedGapType, statusFilter, searchQuery])
+  const scanActive = Boolean(selectedProject && (scanning || scannedProjectId === selectedProject))
+  const linkedRepo = Boolean(selectedProjectRecord?.repository_url)
+  const projectHandovers = handovers.filter((handover) => handover.project_id === selectedProject)
+  const systemStatuses = [
+    { label: 'Data ingestion', value: loading ? 'SYNCING' : documents.length ? `${documents.length} FILES` : 'NO FILES', state: loading ? 'working' : documents.length ? 'online' : 'idle', icon: Database },
+    { label: 'AI analysis', value: scanning ? 'ANALYZING' : scannedProjectId === selectedProject && selectedProject ? 'COMPLETE' : 'STANDBY', state: scanning ? 'working' : scannedProjectId === selectedProject && selectedProject ? 'online' : 'idle', icon: Cpu },
+    { label: 'Memory graph', value: loading ? 'SYNCING' : `${knowledgeNodes.length} ENTITIES`, state: loading ? 'working' : knowledgeNodes.length ? 'online' : 'idle', icon: Network },
+    { label: 'Sentinel engine', value: error ? 'CHECK CONNECTION' : scanning ? 'SCANNING' : scannedProjectId === selectedProject && selectedProject ? 'ONLINE' : 'IDLE', state: error ? 'error' : scanning ? 'working' : scannedProjectId === selectedProject && selectedProject ? 'online' : 'idle', icon: Shield },
+  ]
 
-  const selectedCoverage = overview?.projects.find((p) => p.id === selectedProject)
-  const selectedProjectName = selectedCoverage?.name || 'selected project'
-  const indexedFileNames = projectDocuments.map((doc) => doc.filename.replaceAll('\\', '/').split('/').pop()?.toLowerCase() || '')
-  const missingProjectFiles = activatedProjectId === selectedProject ? [
-    !indexedFileNames.some((name) => name.startsWith('readme.')) ? 'README (no README file in the indexed project inventory)' : '',
-    !indexedFileNames.some((name) => ['package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'poetry.lock', 'pipfile.lock', 'uv.lock', 'cargo.lock', 'composer.lock'].includes(name)) ? 'Dependency lockfile (no common lockfile in the indexed project inventory)' : '',
-  ].filter(Boolean) : []
-
-  // Severity color utility
-  const getSeverityBadgeClass = (severity: string) => {
-    switch (severity.toLowerCase()) {
-      case 'critical':
-        return 'badge-critical'
-      case 'high':
-        return 'badge-high'
-      case 'medium':
-        return 'badge-medium'
-      case 'low':
-        return 'badge-low'
-      default:
-        return 'badge-info'
-    }
-  }
-
-  // Grade color utility
-  const getGradeColor = (grade: string) => {
-    switch (grade) {
-      case 'A':
-        return '#10b981'
-      case 'B':
-        return '#3b82f6'
-      case 'C':
-        return '#f59e0b'
-      case 'D':
-        return '#f97316'
-      default:
-        return '#ef4444'
-    }
-  }
-
-  // Heatmap statistics
-  const heatmapStats = useMemo(() => {
-    const active = risks.filter((r) => !r.is_resolved)
-    const total = active.length || 1
-    const crit = active.filter((r) => r.severity.toLowerCase() === 'critical').length
-    const high = active.filter((r) => r.severity.toLowerCase() === 'high').length
-    const med = active.filter((r) => r.severity.toLowerCase() === 'medium').length
-    const low = active.filter((r) => r.severity.toLowerCase() === 'low').length
-
-    return {
-      total: active.length,
-      crit,
-      high,
-      med,
-      low,
-      critPct: Math.round((crit / total) * 100),
-      highPct: Math.round((high / total) * 100),
-      medPct: Math.round((med / total) * 100),
-      lowPct: Math.round((low / total) * 100),
-    }
-  }, [risks])
-
-  return (
-    <div className="section-container">
-      {/* Hero / Header */}
-      <div className="hero-banner">
-        <div className="hero-content">
-          <div className="flex items-center gap-2 mb-2">
-            <span className="hero-badge flex items-center gap-1.5">
-              <Compass size={14} className="text-cyan-400" />
-              Module 5: Proactive Risk & Continuity Engine
-            </span>
-            <span className="px-2 py-0.5 rounded text-xs font-mono font-semibold bg-emerald-950/60 text-emerald-400 border border-emerald-800/40">
-              Zero-Hallucination Evidence Bounds
-            </span>
-          </div>
-
-          <h2 className="hero-title">Knowledge Loss Radar</h2>
-          <p className="hero-desc">
-            Autonomous discovery of unrecorded architecture decisions (ADR_MISSING), single maintainer vulnerabilities
-            (SECONDARY_OWNER_MISSING), stale technical documentation, and orphaned external dependencies.
-            Calculates an auditable, transparent 0-100 Knowledge Coverage Score for every squad and repository.
-          </p>
-
-          <div className="hero-actions">
-            <label className="radar-project-picker">
-              <FolderKanban size={16} />
-              <span>Project</span>
-              <select aria-label="Select a project for Knowledge Loss Radar" value={selectedProject} onChange={(event) => chooseProject(event.target.value)} disabled={scanning}>
-                <option value="">Select a project</option>
-                {projects.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
-              </select>
-            </label>
-            <button
-              className="primary-btn flex items-center gap-2"
-              onClick={() => void handleScan()}
-              disabled={scanning || !selectedProject}
-            >
-              <RefreshCw size={16} className={scanning ? 'animate-spin' : ''} />
-              <span>{scanning ? `Scanning ${selectedProjectName}…` : activatedProjectId === selectedProject ? 'Run Radar Again' : 'Activate Radar'}</span>
-            </button>
-
-            <button
-              className="secondary-btn flex items-center gap-2"
-              onClick={() => {
-                if (overview?.projects[0]) {
-                  setExplainingProject(overview.projects[0])
-                }
-              }}
-            >
-              <HelpCircle size={16} />
-              <span>Inspect Scoring Formula</span>
-            </button>
-          </div>
-          {!selectedProject && <p className="radar-project-hint">Choose a project to scan its coverage, knowledge gaps, and indexed files.</p>}
-        </div>
+  return <div className="section-container radar-page radar-command-page">
+    <div className="radar-console-overline"><span><i /> SYNORA SENTINEL <b>/</b> PROJECT INTELLIGENCE</span><span className="radar-console-clock"><Clock3 size={13} />{lastScanAt ? `LAST SWEEP ${formatTime(lastScanAt)}` : 'AWAITING PROJECT SWEEP'}</span></div>
+    <header className="radar-console-header">
+      <div className="radar-console-title"><span className="radar-command-kicker"><ScanLine size={15} /> KNOWLEDGE CONTINUITY SYSTEM</span><h1>Loss Radar <em>Command</em></h1><p>Detect documentation gaps, fragile ownership, and continuity risks across your project signals.</p></div>
+      <div className="radar-console-actions">
+        <label className="radar-console-project"><span>ACTIVE PROJECT</span><select aria-label="Select project to scan" value={selectedProject} onChange={(event) => chooseProject(event.target.value)} disabled={scanning || !projects.length}><option value="">Choose project…</option>{projects.map((project) => <option value={project.id} key={project.id}>{project.name}</option>)}</select></label>
+        <button className="radar-command-launch" type="button" onClick={() => void handleScan()} disabled={!selectedProject || scanning || loading}><span>{scanning ? <RefreshCw size={16} className="radar-spinning" /> : <Play size={16} fill="currentColor" />}</span>{scanning ? 'Sweep in progress' : scanSummary && scannedProjectId === selectedProject ? 'Scan again' : 'Start radar'}</button>
       </div>
+    </header>
 
-      {/* Notifications */}
-      {error && (
-        <div className="p-4 mb-6 rounded-lg bg-red-950/60 border border-red-800 text-red-200 flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <AlertCircle size={18} className="text-red-400 shrink-0" />
-            <span className="text-sm">{error}</span>
-          </div>
-          <button onClick={() => setError(null)} className="text-red-400 hover:text-red-300">
-            <X size={16} />
-          </button>
-        </div>
-      )}
+    {error && <div className="radar-console-alert error" role="alert"><AlertTriangle size={16} /><span>{error}</span><button type="button" aria-label="Dismiss error" onClick={() => setError('')}><X size={16} /></button></div>}
+    {successMessage && <div className="radar-console-alert success" role="status"><CheckCircle2 size={16} /><span>{successMessage}</span><button type="button" aria-label="Dismiss message" onClick={() => setSuccessMessage('')}><X size={16} /></button></div>}
 
-      {successMessage && (
-        <div className="p-4 mb-6 rounded-lg bg-emerald-950/60 border border-emerald-800 text-emerald-200 flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <CheckCircle2 size={18} className="text-emerald-400 shrink-0" />
-            <span className="text-sm">{successMessage}</span>
+    <div className="radar-command-grid">
+      <aside className="radar-rail radar-rail-left" aria-label="Scan controls and activity">
+        <section className="radar-hud-module radar-mode-module">
+          <div className="radar-module-heading"><span className="radar-module-icon"><Radio size={15} /></span><div><span>01 / SCAN PROFILE</span><h2>Scan mode</h2></div></div>
+          <div className="radar-mode-options" role="group" aria-label="Scan mode">
+            <button type="button" className={scanMode === 'realtime' ? 'active' : ''} onClick={() => setScanMode('realtime')}><span className="mode-pulse" /><span><strong>Real-time</strong><small>Risk scan + indexed files</small></span><Check size={14} /></button>
+            <button type="button" className={scanMode === 'deep' ? 'active' : ''} onClick={() => setScanMode('deep')}><span className="mode-deep"><Layers3 size={14} /></span><span><strong>Deep scan</strong><small>Refresh graph + team evidence</small></span><Check size={14} /></button>
+            <div className="radar-mode-unavailable"><Clock3 size={14} /><span><strong>Scheduled</strong><small>Scheduler not configured</small></span><b>OFFLINE</b></div>
           </div>
-          <button onClick={() => setSuccessMessage(null)} className="text-emerald-400 hover:text-emerald-300">
-            <X size={16} />
-          </button>
-        </div>
-      )}
-
-      {/* Overview Stat Cards */}
-      <div className="stats-grid mb-6">
-        <div className="stat-card">
-          <div className="stat-header">
-            <span className="stat-label">Platform Average Coverage</span>
-            <div className="stat-icon-wrapper bg-indigo">
-              <Target size={20} />
-            </div>
-          </div>
-          <div className="flex items-baseline gap-3">
-            <div className="stat-value text-3xl font-bold font-mono">
-              {overview ? `${overview.average_coverage_score}%` : '--'}
-            </div>
-            {overview && (
-              <span
-                className="px-2 py-0.5 rounded text-xs font-bold font-mono border"
-                style={{
-                  color: getGradeColor(overview.overall_grade),
-                  borderColor: getGradeColor(overview.overall_grade),
-                  backgroundColor: `${getGradeColor(overview.overall_grade)}15`,
-                }}
-              >
-                Grade {overview.overall_grade}
-              </span>
-            )}
-          </div>
-          <div className="stat-footer">
-            <span className="stat-sub">Across {overview?.projects.length || 0} production projects</span>
-          </div>
-        </div>
-
-        <div className="stat-card">
-          <div className="stat-header">
-            <span className="stat-label">Active Critical SPOFs</span>
-            <div className="stat-icon-wrapper bg-red">
-              <ShieldAlert size={20} />
-            </div>
-          </div>
-          <div className="stat-value text-3xl font-bold text-red-400 font-mono">
-            {overview?.critical_gaps ?? 0}
-          </div>
-          <div className="stat-footer">
-            <span className="stat-sub text-red-400">Immediate knowledge loss risk</span>
-          </div>
-        </div>
-
-        <div className="stat-card">
-          <div className="stat-header">
-            <span className="stat-label">High Severity Gaps</span>
-            <div className="stat-icon-wrapper bg-amber">
-              <AlertTriangle size={20} />
-            </div>
-          </div>
-          <div className="stat-value text-3xl font-bold text-amber-400 font-mono">
-            {overview?.high_gaps ?? 0}
-          </div>
-          <div className="stat-footer">
-            <span className="stat-sub text-amber-400">Missing owners or ADR coverage</span>
-          </div>
-        </div>
-
-        <div className="stat-card">
-          <div className="stat-header">
-            <span className="stat-label">Resolved Remediations</span>
-            <div className="stat-icon-wrapper bg-emerald">
-              <CheckCircle2 size={20} />
-            </div>
-          </div>
-          <div className="stat-value text-3xl font-bold text-emerald-400 font-mono">
-            {overview?.resolved_gaps ?? 0}
-          </div>
-          <div className="stat-footer">
-            <span className="stat-sub text-emerald-400">Audited & recovered by managers</span>
-          </div>
-        </div>
-      </div>
-
-      {activatedProjectId === selectedProject && selectedCoverage && (
-        <section className="content-card radar-project-progress mb-6" aria-label={`${selectedCoverage.name} radar progress`}>
-          <div className="radar-project-progress-heading"><div><span className="hero-badge">PROJECT RADAR RESULTS</span><h3>{selectedCoverage.name}</h3></div><span className="radar-project-grade" style={{ color: getGradeColor(selectedCoverage.grade), borderColor: getGradeColor(selectedCoverage.grade) }}>Grade {selectedCoverage.grade}</span></div>
-          <div className="radar-progress-row"><span>Knowledge coverage</span><strong>{selectedCoverage.knowledge_coverage_score}%</strong></div>
-          <div className="radar-progress-track" role="img" aria-label={`Knowledge coverage ${selectedCoverage.knowledge_coverage_score}%`}><span style={{ width: `${Math.max(0, Math.min(100, selectedCoverage.knowledge_coverage_score))}%`, backgroundColor: getGradeColor(selectedCoverage.grade) }} /></div>
-          <div className="radar-project-metrics"><span><strong>{selectedCoverage.active_gaps_count}</strong> active gaps</span><span><strong>{projectDocuments.length}</strong> indexed files</span><span><strong>{selectedCoverage.critical_gaps_count}</strong> critical gaps</span></div>
-          <div className="radar-missing-files"><strong>File inventory checks</strong>{missingProjectFiles.length ? <ul>{missingProjectFiles.map((file) => <li key={file}>{file}</li>)}</ul> : <p>README and a common dependency lockfile were found in the indexed inventory.</p>}<small>Checks are based on files indexed for this selected project.</small></div>
+          <p className="radar-mode-note">{scanMode === 'deep' ? 'Deep scan also refreshes indexed graph entities and project handovers.' : 'Real-time mode runs the project risk scan and compares its indexed file inventory.'}</p>
         </section>
-      )}
 
-      {/* Project Coverage Heatmap & Scores */}
-      <div className="content-card mb-8">
-        <div className="card-header flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <Layers size={18} className="text-indigo-400" />
-            <h3 className="card-title text-base font-semibold">Project Knowledge Coverage & Bus Factor</h3>
+        <section className="radar-hud-module radar-coverage-module">
+          <div className="radar-module-heading"><span className="radar-module-icon"><Activity size={15} /></span><div><span>02 / PROJECT SIGNALS</span><h2>Scan coverage</h2></div></div>
+          <CoverageRing value={coverage} />
+          <ul className="radar-coverage-sources">
+            <li><FileText size={14} /><span>Documents</span><b>{loading ? '…' : documents.length.toLocaleString()}</b></li>
+            <li><GitBranch size={14} /><span>Code repository</span><b className={linkedRepo ? 'source-on' : ''}>{linkedRepo ? 'LINKED' : 'NONE'}</b></li>
+            <li><Boxes size={14} /><span>Project data</span><b>{coverage == null ? '—' : `${Math.round(coverage)}%`}</b></li>
+            <li><Users size={14} /><span>Team activity</span><b>{projectHandovers.length.toLocaleString()}</b></li>
+          </ul>
+        </section>
+
+        <section className="radar-hud-module radar-feed-module">
+          <div className="radar-module-heading"><span className="radar-module-icon"><Activity size={15} /></span><div><span>03 / EVENT STREAM</span><h2>Detection feed</h2></div><span className={`radar-live-label ${scanning ? 'active' : ''}`}><i />{scanning ? 'LIVE' : 'FEED'}</span></div>
+          {!feedItems.length ? <div className="radar-feed-empty"><CircleDot size={16} /><span>{selectedProject ? 'Run a scan to populate this project feed.' : 'Select a project to begin.'}</span></div> : <ol className="radar-detection-feed">{feedItems.map((item) => <li key={item.id} className={`feed-${item.severity}`}><span className="feed-marker" /><div><div className="feed-meta"><b>{item.kind}</b><time>{formatTime(item.time)}</time></div><strong>{item.title}</strong><p>{item.detail}</p></div></li>)}</ol>}
+        </section>
+      </aside>
+
+      <section className="radar-core-column" aria-label="Live project radar">
+        <section className={`radar-core-panel ${scanning ? 'is-scanning' : ''}`}>
+          <div className="radar-core-topline"><span><i className={scanning ? 'pulse' : ''} />{scanning ? 'SWEEP IN PROGRESS' : scanActive ? 'PROJECT MONITORING' : 'RADAR STANDBY'}</span><span>{selectedProjectName || 'NO PROJECT SELECTED'}</span></div>
+          <div className="radar-visual-stage">
+            <div className="radar-stage-halo" />
+            <div className="radar-orbital orbit-one" /><div className="radar-orbital orbit-two" />
+            <Suspense fallback={<div className="radar-canvas-loading"><Activity size={23} /></div>}>
+              <LiveRadarScene scanning={scanning} active={scanActive} targets={detections} />
+            </Suspense>
+            <svg className="radar-degree-overlay" viewBox="0 0 500 500" aria-hidden="true">
+              <g>{RADAR_MARKS.map((mark, index) => <line key={index} x1={mark.x1} y1={mark.y1} x2={mark.x2} y2={mark.y2} className={index % 6 === 0 ? 'major' : ''} />)}</g>
+              <text x="250" y="20">000°</text><text x="459" y="254">090°</text><text x="250" y="489">180°</text><text x="22" y="254">270°</text>
+            </svg>
+            <div className="radar-target-brackets" aria-hidden="true"><i /><i /><i /><i /></div>
+            <div className="radar-core-hub" aria-live="polite"><span>{scanning ? 'SCANNING' : scanActive ? 'MONITORING' : 'PROJECT RADAR'}</span><strong>{scanning ? 'ACTIVE' : scanActive ? 'READY' : 'STANDBY'}</strong><small>{scanning ? 'PROJECT SWEEP' : `${targetTotal} ACTIVE SIGNAL${targetTotal === 1 ? '' : 'S'}`}</small></div>
+            <div className="radar-stage-coordinates"><span>RANGE / PROJECT</span><strong>{selectedProject ? `${documents.length.toString().padStart(2, '0')} ARTIFACTS` : '—'}</strong></div>
+            <div className="radar-stage-legend"><span><i className="legend-cyan" />INFO</span><span><i className="legend-amber" />MEDIUM</span><span><i className="legend-red" />HIGH</span></div>
           </div>
-          <span className="text-xs text-slate-400">Audited via AST & Institutional Documentation</span>
-        </div>
-
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-4 p-5">
-          {overview?.projects.filter((prj) => !selectedProject || prj.id === selectedProject).map((prj) => {
-            const isScanningThis = scanningProjectId === prj.id
-            const gradeColor = getGradeColor(prj.grade)
-
-            return (
-              <div
-                key={prj.id}
-                className="p-4 rounded-xl border border-slate-800 bg-slate-900/60 hover:border-slate-700 transition flex flex-col justify-between"
-              >
-                <div>
-                  <div className="flex items-start justify-between mb-3">
-                    <div>
-                      <h4 className="font-semibold text-slate-100 text-sm">{prj.name}</h4>
-                      <span className="text-xs text-slate-400 font-mono">{prj.slug}</span>
-                    </div>
-                    <span
-                      className="px-2 py-0.5 rounded text-xs font-bold font-mono border"
-                      style={{
-                        color: gradeColor,
-                        borderColor: gradeColor,
-                        backgroundColor: `${gradeColor}15`,
-                      }}
-                    >
-                      Grade {prj.grade}
-                    </span>
-                  </div>
-
-                  {/* Coverage Health Meter */}
-                  <div className="mb-3">
-                    <div className="flex justify-between text-xs mb-1">
-                      <span className="text-slate-400">Coverage Score</span>
-                      <span className="font-mono font-bold text-slate-200">
-                        {prj.knowledge_coverage_score}%
-                      </span>
-                    </div>
-                    <div className="w-full bg-slate-800 h-2 rounded-full overflow-hidden">
-                      <div
-                        className="h-full transition-all duration-500 rounded-full"
-                        style={{
-                          width: `${Math.max(4, prj.knowledge_coverage_score)}%`,
-                          backgroundColor: gradeColor,
-                        }}
-                      />
-                    </div>
-                  </div>
-
-                  {/* Bus Factor & Gap Metrics */}
-                  <div className="grid grid-cols-2 gap-2 text-xs mb-4">
-                    <div className="p-2 rounded bg-slate-950/50 border border-slate-800/80">
-                      <span className="text-slate-400 block text-[11px]">Bus Factor</span>
-                      <span
-                        className={`font-mono font-bold ${
-                          prj.bus_factor <= 1.0 ? 'text-red-400' : 'text-emerald-400'
-                        }`}
-                      >
-                        {prj.bus_factor.toFixed(1)} {prj.bus_factor <= 1.0 && '⚠️ SPOF'}
-                      </span>
-                    </div>
-                    <div className="p-2 rounded bg-slate-950/50 border border-slate-800/80">
-                      <span className="text-slate-400 block text-[11px]">Active Risks</span>
-                      <span
-                        className={`font-mono font-bold ${
-                          prj.active_gaps_count > 0 ? 'text-amber-400' : 'text-slate-400'
-                        }`}
-                      >
-                        {prj.active_gaps_count} ({prj.critical_gaps_count} crit)
-                      </span>
-                    </div>
-                  </div>
-                </div>
-
-                <div className="flex items-center gap-2 pt-3 border-t border-slate-800/80">
-                  <button
-                    className="flex-1 text-xs py-1.5 px-2 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 transition font-medium flex items-center justify-center gap-1.5"
-                    onClick={() => void handleScan(prj.id)}
-                    disabled={isScanningThis}
-                  >
-                    <RefreshCw size={12} className={isScanningThis ? 'animate-spin' : ''} />
-                    <span>{isScanningThis ? 'Auditing...' : 'Rescan'}</span>
-                  </button>
-
-                  <button
-                    className="text-xs py-1.5 px-2 rounded border border-indigo-700/60 text-indigo-300 hover:bg-indigo-950/50 transition font-medium flex items-center gap-1"
-                    onClick={() => setExplainingProject(prj)}
-                  >
-                    <Info size={12} />
-                    <span>Formula</span>
-                  </button>
-                </div>
-              </div>
-            )
-          })}
-        </div>
-
-        {/* Global Risk Distribution Heatmap Bar */}
-        <div className="px-5 pb-5">
-          <div className="flex items-center justify-between text-xs text-slate-400 mb-1.5">
-            <span className="font-medium">Active Risk Severity Spectrum</span>
-            <span>{heatmapStats.total} total active gaps</span>
+          <div className="radar-platform-label"><span className="platform-mark"><span /><span /><span /></span><div><b>HOLOGRAPHIC PROJECTION DECK</b><small>{targetTotal ? `${targetTotal} evidence-backed target${targetTotal === 1 ? '' : 's'} plotted from this project` : 'Targets appear here only when project evidence is detected'}</small></div><span className="radar-platform-readout">{scanSummary ? `COVERAGE ${Math.round(scanSummary.coverage)}%` : 'SIGNAL AWAITING'}</span></div>
+        </section>
+        <section className="radar-findings-console" aria-labelledby="radar-findings-title">
+          <div className="radar-findings-console-heading"><div><span>04 / EVIDENCE REVIEW</span><h2 id="radar-findings-title">Knowledge findings</h2></div><span>{filteredRisks.length} / {projectRisks.length} SIGNALS</span></div>
+          <div className="radar-findings-toolbar">
+            <label className="radar-findings-search"><Search size={15} /><input type="search" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search project signals" aria-label="Search findings" /></label>
+            <label className="radar-severity-filter"><span>LEVEL</span><select value={severity} onChange={(event) => setSeverity(event.target.value)} aria-label="Filter by severity"><option value="all">All levels</option><option value="critical">Critical</option><option value="high">High</option><option value="medium">Medium</option><option value="low">Low</option></select></label>
+            <div className="radar-status-filter" role="group" aria-label="Filter findings by status">{(['open', 'resolved', 'all'] as StatusFilter[]).map((filter) => <button type="button" key={filter} className={statusFilter === filter ? 'active' : ''} onClick={() => setStatusFilter(filter)}>{filter === 'open' ? `Open ${openCount}` : filter === 'resolved' ? `Resolved ${resolvedCount}` : `All ${projectRisks.length}`}</button>)}</div>
           </div>
-          <div className="w-full h-3 rounded-full overflow-hidden flex bg-slate-800">
-            {heatmapStats.crit > 0 && (
-              <div
-                style={{ width: `${heatmapStats.critPct}%` }}
-                className="bg-red-500 transition-all"
-                title={`Critical: ${heatmapStats.crit} (${heatmapStats.critPct}%)`}
-              />
-            )}
-            {heatmapStats.high > 0 && (
-              <div
-                style={{ width: `${heatmapStats.highPct}%` }}
-                className="bg-amber-500 transition-all"
-                title={`High: ${heatmapStats.high} (${heatmapStats.highPct}%)`}
-              />
-            )}
-            {heatmapStats.med > 0 && (
-              <div
-                style={{ width: `${heatmapStats.medPct}%` }}
-                className="bg-yellow-500 transition-all"
-                title={`Medium: ${heatmapStats.med} (${heatmapStats.medPct}%)`}
-              />
-            )}
-            {heatmapStats.low > 0 && (
-              <div
-                style={{ width: `${heatmapStats.lowPct}%` }}
-                className="bg-blue-500 transition-all"
-                title={`Low: ${heatmapStats.low} (${heatmapStats.lowPct}%)`}
-              />
-            )}
-          </div>
-          <div className="flex items-center gap-4 text-xs mt-2 text-slate-400">
-            <span className="flex items-center gap-1.5">
-              <span className="w-2.5 h-2.5 rounded-full bg-red-500 inline-block" /> Critical ({heatmapStats.crit})
-            </span>
-            <span className="flex items-center gap-1.5">
-              <span className="w-2.5 h-2.5 rounded-full bg-amber-500 inline-block" /> High ({heatmapStats.high})
-            </span>
-            <span className="flex items-center gap-1.5">
-              <span className="w-2.5 h-2.5 rounded-full bg-yellow-500 inline-block" /> Medium ({heatmapStats.med})
-            </span>
-            <span className="flex items-center gap-1.5">
-              <span className="w-2.5 h-2.5 rounded-full bg-blue-500 inline-block" /> Low ({heatmapStats.low})
-            </span>
-          </div>
-        </div>
-      </div>
+          {loading ? <div className="radar-findings-empty"><RefreshCw size={18} className="radar-spinning" /><span>Loading project evidence…</span></div>
+            : filteredRisks.length === 0 ? <div className="radar-findings-empty"><CheckCircle2 size={21} /><h3>{statusFilter === 'open' ? 'No open knowledge findings' : 'No findings match these filters'}</h3><p>{!selectedProject ? 'Select a project to review its findings.' : projectRisks.length === 0 ? 'Start a radar scan to check for ownership and documentation risks.' : 'Change the filters to review other findings.'}</p></div>
+              : <div className="radar-finding-list">{filteredRisks.map((risk) => <article className={`radar-finding-row ${risk.is_resolved ? 'resolved' : ''}`} key={risk.id}><div className={`radar-severity-mark ${risk.severity.toLowerCase()}`} aria-hidden="true" /><div className="radar-finding-copy"><div className="radar-finding-meta"><span className={`radar-severity-label ${risk.severity.toLowerCase()}`}>{risk.severity} priority</span><span>{risk.gap_type.replaceAll('_', ' ').toLowerCase()}</span><time dateTime={risk.detected_at}>Detected {new Date(risk.detected_at).toLocaleDateString()}</time></div><h3>{risk.module_name}</h3><p>{risk.description}</p>{risk.recommended_remediation && <div className="radar-next-step"><strong>Suggested next step</strong><p>{risk.recommended_remediation}</p></div>}</div>{!risk.is_resolved ? <button type="button" className="radar-resolve-button" onClick={() => { setResolvingRisk(risk); setResolutionNotes('') }}><UserCheck size={15} />Mark addressed</button> : <span className="radar-resolved-label"><Check size={15} />Resolved</span>}</article>)}</div>}
+        </section>
+      </section>
 
-      {/* Filter & Search Toolbar */}
-      <div className="content-card mb-6">
-        <div className="p-4 flex flex-wrap items-center justify-between gap-4">
-          <div className="flex flex-wrap items-center gap-3">
-            {/* Search Input */}
-            <div className="relative min-w-[220px]">
-              <Search size={14} className="absolute left-3 top-3 text-slate-400" />
-              <input
-                type="text"
-                className="w-full pl-9 pr-3 py-1.5 text-xs rounded-lg bg-slate-900 border border-slate-700 text-slate-100 placeholder-slate-400 focus:outline-none focus:border-indigo-500"
-                placeholder="Search module, evidence, or CVE..."
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-              />
-            </div>
+      <aside className="radar-rail radar-rail-right" aria-label="Project intelligence summary">
+        <section className="radar-hud-module radar-globe-module"><div className="radar-module-heading"><span className="radar-module-icon"><Network size={15} /></span><div><span>05 / GRAPH SPACE</span><h2>Holographic globe</h2></div></div><KnowledgeGlobe nodes={knowledgeNodes} /><p className="radar-globe-footnote">Schematic topology view · positions are not geographic</p></section>
 
-            {/* Project Filter */}
-            <select
-              className="py-1.5 px-3 text-xs rounded-lg bg-slate-900 border border-slate-700 text-slate-200 focus:outline-none focus:border-indigo-500"
-              value={selectedProject || 'all'}
-              onChange={(e) => chooseProject(e.target.value === 'all' ? '' : e.target.value)}
-            >
-              <option value="all">All Projects</option>
-              {overview?.projects.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name}
-                </option>
-              ))}
-            </select>
+        <section className="radar-hud-module radar-metrics-module"><div className="radar-module-heading"><span className="radar-module-icon"><Layers3 size={15} /></span><div><span>06 / PROJECT METRICS</span><h2>Scan metrics</h2></div></div><div className="radar-metric-stack"><div><span>Total artifacts</span><strong>{documents.length.toLocaleString()}</strong><small>indexed documents</small></div><div><span>Detected entities</span><strong>{knowledgeNodes.length.toLocaleString()}</strong><small>knowledge graph nodes</small></div><div><span>Coverage score</span><strong>{coverage == null ? '—' : `${Math.round(coverage)}%`}</strong><small>{selectedCoverage?.grade ? `grade ${selectedCoverage.grade}` : 'project continuity'}</small></div></div></section>
 
-            {/* Severity Filter */}
-            <select
-              className="py-1.5 px-3 text-xs rounded-lg bg-slate-900 border border-slate-700 text-slate-200 focus:outline-none focus:border-indigo-500"
-              value={selectedSeverity}
-              onChange={(e) => setSelectedSeverity(e.target.value)}
-            >
-              <option value="all">All Severities</option>
-              <option value="critical">Critical</option>
-              <option value="high">High</option>
-              <option value="medium">Medium</option>
-              <option value="low">Low</option>
-            </select>
+        <section className="radar-hud-module radar-risk-module"><div className="radar-module-heading"><span className="radar-module-icon"><AlertTriangle size={15} /></span><div><span>07 / SIGNAL CLASSIFICATION</span><h2>Risk intelligence</h2></div></div><div className="radar-risk-summary"><div className="radar-risk-donut" style={{ background: riskDonut }} aria-label={highRiskShare == null ? 'No risk signals detected' : `${highRiskShare}% of detected signals are high or critical`}><span><strong>{highRiskShare == null ? '—' : `${highRiskShare}%`}</strong><small>HIGH RISK</small></span></div><div className="radar-risk-legend">{SEVERITY_ORDER.map((level) => <div key={level}><i className={`risk-dot ${level}`} /><span>{level === 'critical' ? 'Critical' : `${level[0].toUpperCase()}${level.slice(1)} risk`}</span><b>{severityCounts[level]}</b></div>)}</div></div></section>
 
-            {/* Gap Type Filter */}
-            <select
-              className="py-1.5 px-3 text-xs rounded-lg bg-slate-900 border border-slate-700 text-slate-200 focus:outline-none focus:border-indigo-500"
-              value={selectedGapType}
-              onChange={(e) => setSelectedGapType(e.target.value)}
-            >
-              <option value="all">All Gap Categories</option>
-              <option value="ADR_MISSING">Missing ADR (ADR_MISSING)</option>
-              <option value="SECONDARY_OWNER_MISSING">Single Maintainer (SECONDARY_OWNER_MISSING)</option>
-              <option value="STALE_DOCUMENTATION">Stale Documentation (STALE_DOCUMENTATION)</option>
-              <option value="UNDOCUMENTED_DEPENDENCY">Undocumented Dependency</option>
-            </select>
-          </div>
-
-          {/* Status Tabs */}
-          <div className="flex items-center gap-1 bg-slate-900 p-1 rounded-lg border border-slate-800">
-            <button
-              className={`px-3 py-1 text-xs font-medium rounded-md transition ${
-                statusFilter === 'active'
-                  ? 'bg-indigo-600 text-white'
-                  : 'text-slate-400 hover:text-slate-200'
-              }`}
-              onClick={() => setStatusFilter('active')}
-            >
-              Active ({risks.filter((r) => !r.is_resolved).length})
-            </button>
-            <button
-              className={`px-3 py-1 text-xs font-medium rounded-md transition ${
-                statusFilter === 'resolved'
-                  ? 'bg-indigo-600 text-white'
-                  : 'text-slate-400 hover:text-slate-200'
-              }`}
-              onClick={() => setStatusFilter('resolved')}
-            >
-              Resolved ({risks.filter((r) => r.is_resolved).length})
-            </button>
-            <button
-              className={`px-3 py-1 text-xs font-medium rounded-md transition ${
-                statusFilter === 'all'
-                  ? 'bg-indigo-600 text-white'
-                  : 'text-slate-400 hover:text-slate-200'
-              }`}
-              onClick={() => setStatusFilter('all')}
-            >
-              All ({risks.length})
-            </button>
-          </div>
-        </div>
-      </div>
-
-      {/* Discovered Knowledge Risks List */}
-      <div className="space-y-4">
-        {loading ? (
-          <div className="text-center py-12 text-slate-400">
-            <RefreshCw size={24} className="animate-spin mx-auto mb-2 text-indigo-400" />
-            <p className="text-sm">Synthesizing institutional risk radar...</p>
-          </div>
-        ) : filteredRisks.length === 0 ? (
-          <div className="text-center py-12 bg-slate-900/40 rounded-xl border border-slate-800 text-slate-400">
-            <CheckCircle2 size={32} className="mx-auto mb-2 text-emerald-400" />
-            <h4 className="text-slate-200 font-semibold mb-1">No Knowledge Risks Found</h4>
-            <p className="text-xs">
-              All scanned items in this filter criteria meet architecture and documentation coverage standards.
-            </p>
-          </div>
-        ) : (
-          filteredRisks.map((risk) => {
-            const isResolved = risk.is_resolved
-            const project = overview?.projects.find((p) => p.id === risk.project_id)
-
-            return (
-              <div
-                key={risk.id}
-                className={`p-5 rounded-xl border transition-all ${
-                  isResolved
-                    ? 'bg-slate-900/30 border-slate-800/60 opacity-80'
-                    : 'bg-slate-900/70 border-slate-800 hover:border-slate-700 shadow-sm'
-                }`}
-              >
-                <div className="flex flex-col md:flex-row md:items-start justify-between gap-4">
-                  <div className="flex-1">
-                    {/* Header line: Tags & Module Name */}
-                    <div className="flex flex-wrap items-center gap-2 mb-2">
-                      <span className={`px-2 py-0.5 rounded text-[11px] font-bold uppercase tracking-wider font-mono ${getSeverityBadgeClass(risk.severity)}`}>
-                        {risk.severity}
-                      </span>
-
-                      <span className="px-2 py-0.5 rounded text-[11px] font-mono font-medium bg-slate-800 text-slate-300 border border-slate-700">
-                        {risk.gap_type}
-                      </span>
-
-                      {project && (
-                        <span className="px-2 py-0.5 rounded text-[11px] font-medium bg-indigo-950/60 text-indigo-300 border border-indigo-800/40">
-                          {project.name}
-                        </span>
-                      )}
-
-                      {isResolved ? (
-                        <span className="px-2 py-0.5 rounded text-[11px] font-medium bg-emerald-950/80 text-emerald-400 border border-emerald-800/60 flex items-center gap-1">
-                          <Check size={12} /> Resolved
-                        </span>
-                      ) : (
-                        <span className="px-2 py-0.5 rounded text-[11px] font-medium bg-amber-950/60 text-amber-400 border border-amber-800/40">
-                          Active Risk
-                        </span>
-                      )}
-                    </div>
-
-                    <h3 className="text-base font-semibold text-slate-100 mb-2 flex items-center gap-2">
-                      <span>{risk.module_name}</span>
-                    </h3>
-
-                    {/* Evidence & Grounded Description */}
-                    <div className="p-3 rounded-lg bg-slate-950/60 border border-slate-800/80 mb-3 text-xs text-slate-300 leading-relaxed">
-                      <div className="text-[11px] uppercase tracking-wider font-semibold text-slate-400 mb-1 flex items-center gap-1.5">
-                        <FileText size={12} className="text-slate-400" />
-                        Grounded Evidence & Finding:
-                      </div>
-                      <p>{risk.description}</p>
-                    </div>
-
-                    {/* Actionable Remediation Protocol */}
-                    {risk.recommended_remediation && (
-                      <div className="p-3 rounded-lg bg-indigo-950/20 border border-indigo-900/40 text-xs text-indigo-200">
-                        <div className="text-[11px] uppercase tracking-wider font-semibold text-indigo-400 mb-1 flex items-center gap-1.5">
-                          <Compass size={12} className="text-indigo-400" />
-                          Prescribed Remediation Protocol:
-                        </div>
-                        <p className="whitespace-pre-line">{risk.recommended_remediation}</p>
-                      </div>
-                    )}
-                  </div>
-
-                  {/* Actions & Timestamps */}
-                  <div className="flex md:flex-col items-end justify-between md:justify-start gap-3 shrink-0">
-                    <div className="text-right text-xs text-slate-500 font-mono">
-                      <div>Detected {new Date(risk.detected_at).toLocaleDateString()}</div>
-                      {risk.resolved_at && (
-                        <div className="text-emerald-500/80">
-                          Resolved {new Date(risk.resolved_at).toLocaleDateString()}
-                        </div>
-                      )}
-                    </div>
-
-                    {!isResolved && (
-                      <button
-                        className="py-1.5 px-3 rounded-lg text-xs font-medium bg-indigo-600 hover:bg-indigo-500 text-white transition flex items-center gap-1.5 shadow-sm"
-                        onClick={() => {
-                          setResolvingRisk(risk)
-                          setResolutionNotes('')
-                        }}
-                      >
-                        <UserCheck size={14} />
-                        <span>Remediate Risk</span>
-                      </button>
-                    )}
-                  </div>
-                </div>
-              </div>
-            )
-          })
-        )}
-      </div>
-
-      {/* Remediation Action Modal */}
-      {resolvingRisk && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm">
-          <div className="content-card w-full max-w-lg overflow-hidden border border-slate-700 shadow-2xl">
-            <div className="card-header flex items-center justify-between border-b border-slate-800">
-              <div className="flex items-center gap-2">
-                <CheckCircle2 size={18} className="text-emerald-400" />
-                <h3 className="card-title text-base font-semibold">Remediate Knowledge Risk</h3>
-              </div>
-              <button
-                onClick={() => setResolvingRisk(null)}
-                className="text-slate-400 hover:text-slate-200"
-              >
-                <X size={18} />
-              </button>
-            </div>
-
-            <form onSubmit={handleConfirmResolution} className="p-6 space-y-4">
-              <div>
-                <label className="text-xs font-semibold text-slate-400 uppercase tracking-wider block mb-1">
-                  Target Component
-                </label>
-                <div className="p-2.5 rounded-lg bg-slate-950 border border-slate-800 text-xs font-mono text-slate-200">
-                  {resolvingRisk.module_name} ({resolvingRisk.gap_type})
-                </div>
-              </div>
-
-              <div>
-                <label className="text-xs font-semibold text-slate-400 uppercase tracking-wider block mb-1">
-                  Manager / Reviewer Attribution
-                </label>
-                <input
-                  type="text"
-                  required
-                  className="w-full px-3 py-2 text-xs rounded-lg bg-slate-950 border border-slate-800 text-slate-100 focus:outline-none focus:border-indigo-500"
-                  value={resolverName}
-                  onChange={(e) => setResolverName(e.target.value)}
-                />
-              </div>
-
-              <div>
-                <label className="text-xs font-semibold text-slate-400 uppercase tracking-wider block mb-1">
-                  Resolution Notes & Evidence Link
-                </label>
-                <textarea
-                  required
-                  rows={4}
-                  className="w-full px-3 py-2 text-xs rounded-lg bg-slate-950 border border-slate-800 text-slate-100 focus:outline-none focus:border-indigo-500 resize-none"
-                  placeholder="Document how this gap was remediated (e.g. 'ADR-042 committed to repository; Sarah Chen assigned as secondary reviewer on proxy cluster')."
-                  value={resolutionNotes}
-                  onChange={(e) => setResolutionNotes(e.target.value)}
-                />
-              </div>
-
-              <div className="p-3 rounded-lg bg-slate-950/60 border border-slate-800 text-xs text-slate-400">
-                <span className="text-emerald-400 font-semibold block mb-0.5">Continuous Audit Guarantee:</span>
-                Resolving this risk recalculates the project Knowledge Coverage Score immediately and appends a verified
-                entry to the immutable institutional Audit Log.
-              </div>
-
-              <div className="flex items-center justify-end gap-3 pt-3 border-t border-slate-800">
-                <button
-                  type="button"
-                  className="px-4 py-2 text-xs rounded-lg text-slate-400 hover:text-slate-200 transition"
-                  onClick={() => setResolvingRisk(null)}
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={submittingResolution}
-                  className="px-4 py-2 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white transition flex items-center gap-1.5 shadow"
-                >
-                  <Check size={14} />
-                  <span>{submittingResolution ? 'Logging Resolution...' : 'Confirm Resolution'}</span>
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
-
-      {/* Formula Transparency & Score Explanation Modal */}
-      {explainingProject && explainingProject.explanation && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm">
-          <div className="content-card w-full max-w-2xl max-h-[90vh] overflow-y-auto border border-slate-700 shadow-2xl">
-            <div className="card-header flex items-center justify-between border-b border-slate-800">
-              <div className="flex items-center gap-2">
-                <HelpCircle size={18} className="text-indigo-400" />
-                <h3 className="card-title text-base font-semibold">
-                  Knowledge Coverage Score Breakdown: {explainingProject.name}
-                </h3>
-              </div>
-              <button
-                onClick={() => setExplainingProject(null)}
-                className="text-slate-400 hover:text-slate-200"
-              >
-                <X size={18} />
-              </button>
-            </div>
-
-            <div className="p-6 space-y-6">
-              {/* Score Banner */}
-              <div className="p-4 rounded-xl bg-slate-950 border border-slate-800 flex items-center justify-between">
-                <div>
-                  <span className="text-xs uppercase tracking-wider text-slate-400 block font-semibold">
-                    Current Coverage Score
-                  </span>
-                  <div className="text-3xl font-mono font-bold text-slate-100">
-                    {explainingProject.explanation.score}%
-                  </div>
-                </div>
-                <div className="text-right">
-                  <span className="text-xs uppercase tracking-wider text-slate-400 block font-semibold">
-                    Continuity Grade
-                  </span>
-                  <span
-                    className="text-2xl font-mono font-bold"
-                    style={{ color: getGradeColor(explainingProject.explanation.grade) }}
-                  >
-                    Grade {explainingProject.explanation.grade}
-                  </span>
-                </div>
-              </div>
-
-              {/* Formula Explanation */}
-              <div>
-                <h4 className="text-xs font-semibold text-slate-400 uppercase tracking-wider mb-2">
-                  Transparent Mathematical Formula
-                </h4>
-                <div className="p-3 rounded-lg bg-slate-950 border border-slate-800 font-mono text-xs text-indigo-300">
-                  {explainingProject.explanation.formula}
-                </div>
-              </div>
-
-              {/* Factors Breakdown */}
-              <div>
-                <h4 className="text-xs font-semibold text-slate-400 uppercase tracking-wider mb-2">
-                  Base Factor Contributions (Raw: {explainingProject.explanation.raw_score} / 100)
-                </h4>
-                <div className="grid grid-cols-2 gap-3">
-                  <div className="p-3 rounded-lg bg-slate-950 border border-slate-800">
-                    <span className="text-xs text-slate-400 block">Documentation (max 35 pts)</span>
-                    <span className="text-base font-mono font-bold text-slate-200">
-                      +{explainingProject.explanation.breakdown.documentation_points} pts
-                    </span>
-                  </div>
-                  <div className="p-3 rounded-lg bg-slate-950 border border-slate-800">
-                    <span className="text-xs text-slate-400 block">Decisions / ADRs (max 30 pts)</span>
-                    <span className="text-base font-mono font-bold text-slate-200">
-                      +{explainingProject.explanation.breakdown.decision_points} pts
-                    </span>
-                  </div>
-                  <div className="p-3 rounded-lg bg-slate-950 border border-slate-800">
-                    <span className="text-xs text-slate-400 block">Ownership & Bus Factor (max 20 pts)</span>
-                    <span className="text-base font-mono font-bold text-slate-200">
-                      +{explainingProject.explanation.breakdown.ownership_points} pts
-                    </span>
-                  </div>
-                  <div className="p-3 rounded-lg bg-slate-950 border border-slate-800">
-                    <span className="text-xs text-slate-400 block">Verification Ratio (max 15 pts)</span>
-                    <span className="text-base font-mono font-bold text-slate-200">
-                      +{explainingProject.explanation.breakdown.verification_points} pts
-                    </span>
-                  </div>
-                </div>
-              </div>
-
-              {/* Itemized Penalty Deductions */}
-              <div>
-                <h4 className="text-xs font-semibold text-slate-400 uppercase tracking-wider mb-2 flex items-center justify-between">
-                  <span>Itemized Penalty Deductions</span>
-                  <span className="text-red-400 font-mono">
-                    Total: -{explainingProject.explanation.penalties} pts
-                  </span>
-                </h4>
-
-                {explainingProject.explanation.penalty_breakdown.length === 0 ? (
-                  <div className="p-3 rounded-lg bg-emerald-950/30 border border-emerald-800/40 text-emerald-300 text-xs">
-                    No active penalties! All discovered risks in this project have been resolved.
-                  </div>
-                ) : (
-                  <div className="space-y-2 max-h-48 overflow-y-auto">
-                    {explainingProject.explanation.penalty_breakdown.map((p, idx) => (
-                      <div
-                        key={idx}
-                        className="p-2.5 rounded-lg bg-slate-950 border border-slate-800 flex items-center justify-between text-xs"
-                      >
-                        <div>
-                          <span className="font-semibold text-slate-200 block">{p.module_name}</span>
-                          <span className="text-slate-400 text-[11px] font-mono uppercase">
-                            {p.severity} risk
-                          </span>
-                        </div>
-                        <span className="font-mono font-bold text-red-400">-{p.deduction} pts</span>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-
-              <div className="flex justify-end pt-3 border-t border-slate-800">
-                <button
-                  type="button"
-                  className="px-4 py-2 text-xs font-semibold rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 transition"
-                  onClick={() => setExplainingProject(null)}
-                >
-                  Close Breakdown
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
+        <section className="radar-hud-module radar-system-module"><div className="radar-module-heading"><span className="radar-module-icon"><Cpu size={15} /></span><div><span>08 / SUBSYSTEMS</span><h2>System status</h2></div></div><ul>{systemStatuses.map(({ label, value, state, icon: Icon }) => <li key={label}><Icon size={14} /><span>{label}</span><b className={`system-${state}`}><i />{value}</b></li>)}</ul></section>
+      </aside>
     </div>
-  )
+
+    <div className="radar-file-evidence" aria-live="polite"><div><FileWarning size={16} /><span>FILE INTEGRITY</span><b>{scannedProjectId === selectedProject ? `${missingFiles.length} gap${missingFiles.length === 1 ? '' : 's'}` : 'AWAITING SWEEP'}</b></div>{scannedProjectId !== selectedProject ? <p>Select a project and start Radar to check its indexed source inventory.</p> : documents.length === 0 ? <div className="radar-file-empty"><FileText size={17} /><p>No source files are indexed. Missing files cannot be confirmed until a project archive is uploaded.</p>{onOpenProjects && selectedProject && <button type="button" onClick={() => onOpenProjects(selectedProject, selectedProjectName)}>Open this project in Projects</button>}</div> : missingFiles.length ? <ul className="radar-missing-file-list">{missingFiles.map((file) => <li key={file.filename}><FileWarning size={15} /><span><strong>{file.filename}</strong><small>{file.reason}</small></span><b className={`radar-missing-priority ${file.priority.toLowerCase()}`}>{file.priority} priority</b></li>)}</ul> : <p className="radar-files-clear"><CheckCircle2 size={16} />No missing README or supported dependency lockfile detected.</p>}
+      <small>Checks compare expected files with documents indexed for the selected project.</small>
+    </div>
+
+    {resolvingRisk && <div className="radar-modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setResolvingRisk(null) }}><section className="radar-resolve-modal" role="dialog" aria-modal="true" aria-labelledby="radar-resolve-title"><header><div><CheckCircle2 size={19} /><h2 id="radar-resolve-title">Mark finding addressed</h2></div><button type="button" aria-label="Close" onClick={() => setResolvingRisk(null)}><X size={18} /></button></header><p className="radar-modal-target">{resolvingRisk.module_name} · {resolvingRisk.gap_type.replaceAll('_', ' ')}</p><form onSubmit={(event) => void handleResolve(event)}><label>Reviewed by<input value={resolverName} onChange={(event) => setResolverName(event.target.value)} required /></label><label>Resolution notes<textarea rows={3} value={resolutionNotes} onChange={(event) => setResolutionNotes(event.target.value)} placeholder="Add a short note about the fix or evidence" /></label><footer><button type="button" className="radar-modal-cancel" onClick={() => setResolvingRisk(null)}>Cancel</button><button type="submit" className="radar-start-button" disabled={submittingResolution}>{submittingResolution ? 'Saving…' : 'Confirm resolution'}</button></footer></form></section></div>}
+  </div>
 }

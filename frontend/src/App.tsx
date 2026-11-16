@@ -12,6 +12,8 @@ import { ErrorBoundary } from './components/ErrorBoundary'
 import { ToastProvider, useToast } from './components/Toast'
 import { AuthModal } from './components/AuthModal'
 import { WelcomeLogin } from './components/WelcomeLogin'
+import { DashboardSpatialBackdrop } from './components/DashboardSpatialBackdrop'
+import { ManagerDashboardAtmosphere } from './components/ManagerDashboardAtmosphere'
 import {
   fetchHealth,
   fetchHandovers,
@@ -207,7 +209,7 @@ function AppContent() {
   }, [currentUser])
 
   useEffect(() => {
-    if ((currentUser?.role === 'manager' || currentUser?.role === 'admin') && !['dashboard', 'projects', 'handovers'].includes(activeTab)) {
+    if ((currentUser?.role === 'manager' || currentUser?.role === 'admin') && !['dashboard', 'projects', 'handovers', 'radar'].includes(activeTab)) {
       setActiveTab('dashboard')
     }
   }, [currentUser, activeTab])
@@ -221,6 +223,7 @@ function AppContent() {
         title: 'Handover Created',
         message: `Dossier '${newItem.employee_name}' created in Draft status.`,
       })
+      return newItem
     } catch (err: any) {
       addToast({
         type: 'error',
@@ -257,8 +260,9 @@ function AppContent() {
   }
 
   return (
-    <div className="app-layout">
+    <div className={`app-layout dashboard-layout ${(currentUser.role === 'manager' || currentUser.role === 'admin') ? 'manager-mode' : 'employee-mode'} ${activeTab === 'radar' ? 'radar-mode' : ''}`}>
       <Navbar
+        dashboardMode
         activeTab={activeTab}
         setActiveTab={setActiveTab}
         health={health}
@@ -271,6 +275,10 @@ function AppContent() {
           setCurrentUser(null)
         }}
       />
+
+      {currentUser.role === 'manager' || currentUser.role === 'admin'
+        ? <ManagerDashboardAtmosphere />
+        : <DashboardSpatialBackdrop />}
 
       <main className="main-content">
         {loading && (
@@ -327,14 +335,21 @@ function AppContent() {
           />
         )}
 
-        {activeTab === 'radar' && <RadarView projectId={activeProjectId} />}
+        {activeTab === 'radar' && <RadarView projectId={activeProjectId} onOpenProjects={(projectId, projectName) => {
+          setActiveProjectId(projectId)
+          setActiveProjectName(projectName)
+          if (currentUser && projectId) localStorage.setItem(`synora_active_project_${currentUser.id}`, projectId)
+          setActiveTab('projects')
+        }} />}
 
-        {activeTab === 'sentinel' && <SentinelView risks={risks} projectId={activeProjectId} />}
+        {activeTab === 'sentinel' && <SentinelView risks={risks} projectId={activeProjectId} currentUserName={currentUser.full_name} canManage={currentUser.role === 'manager' || currentUser.role === 'admin'} />}
 
         {activeTab === 'knowledge' && (
           <KnowledgeView
             nodes={nodes}
             projectId={activeProjectId}
+            currentUserName={currentUser.full_name}
+            canManage={currentUser.role === 'manager' || currentUser.role === 'admin'}
             onRefreshNodes={async () => {
               try {
                 const refreshed = await fetchKnowledgeNodes()

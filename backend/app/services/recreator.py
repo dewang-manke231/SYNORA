@@ -252,9 +252,23 @@ class RecreatorService:
         scripts: Dict[str, str] = {}
         env_vars: set[str] = set()
         manifests: List[str] = []
+        ides: set[str] = set()
         for doc in documents:
             source_path = (doc.metadata_tags or {}).get("original_filename", doc.filename).replace("\\", "/")
             base = PurePosixPath(source_path).name.lower()
+            path_parts = {part.lower() for part in PurePosixPath(source_path).parts}
+            if ".vscode" in path_parts or base.endswith(".code-workspace"):
+                ides.add("Visual Studio Code")
+            if ".idea" in path_parts:
+                ides.add("JetBrains IDE")
+            if ".fleet" in path_parts:
+                ides.add("JetBrains Fleet")
+            if ".vs" in path_parts or base.endswith(".sln"):
+                ides.add("Visual Studio")
+            if ".zed" in path_parts:
+                ides.add("Zed")
+            if ".settings" in path_parts or base == ".project":
+                ides.add("Eclipse IDE")
             manifest_path = source_path
             text = doc.raw_text or ""
             if base in {"requirements.txt", "pyproject.toml", "pipfile"}:
@@ -299,6 +313,7 @@ class RecreatorService:
         return {
             "stack_type": stack,
             "detected_frameworks": sorted(frameworks),
+            "detected_ides": sorted(ides),
             "python_version": "Not specified in uploaded manifests",
             "node_version": "Not specified in uploaded manifests",
             "manifest_files_found": sorted(set(manifests)),

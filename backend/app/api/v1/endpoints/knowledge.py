@@ -223,6 +223,7 @@ def verify_knowledge_node(
             notes=payload.notes,
             modified_label=payload.modified_label,
             modified_details=payload.modified_details,
+            modified_owner=payload.modified_owner,
         )
         return updated_node
     except ValueError as e:

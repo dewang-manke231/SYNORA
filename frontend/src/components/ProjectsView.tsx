@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
-  ArrowLeft, BookOpen, CheckCircle2, ChevronRight, CircleHelp, ExternalLink, GitBranch, Link2, Plus, Trash2,
+  ArrowLeft, BookOpen, CheckCircle2, ChevronRight, CircleHelp, ExternalLink, GitBranch, Link2, Plus, Search, Trash2,
   Cpu, FileArchive, FileText, FolderKanban, LoaderCircle, Radar, ShieldAlert,
   Terminal, UploadCloud, X,
 } from 'lucide-react'
@@ -55,6 +55,8 @@ export const ProjectsView: React.FC<ProjectViewProps> = ({ userId, activeProject
   const [newLinkUrl, setNewLinkUrl] = useState('')
   const [repositoryUrl, setRepositoryUrl] = useState('')
   const [savingRepository, setSavingRepository] = useState(false)
+  const [projectQuery, setProjectQuery] = useState('')
+  const [projectFilter, setProjectFilter] = useState<'all' | 'gaps' | 'sync'>('all')
   const fileInput = useRef<HTMLInputElement>(null)
   const extractFileInput = useRef<HTMLInputElement>(null)
   const activeProjectRef = useRef(activeProjectId)
@@ -288,21 +290,38 @@ export const ProjectsView: React.FC<ProjectViewProps> = ({ userId, activeProject
   const docsCount = documents.length
   const observedFindings = analysisFindings.filter((finding) => finding.evidence_type === 'observed').length
   const inferredFindings = analysisFindings.filter((finding) => finding.evidence_type !== 'observed').length
+  const visibleProjects = projects.filter((project) => {
+    const metric = metrics[project.id]
+    const matchesQuery = `${project.name} ${project.description || ''} ${project.repository_url || ''}`.toLowerCase().includes(projectQuery.trim().toLowerCase())
+    const matchesFilter = projectFilter === 'all' || (projectFilter === 'gaps' ? (metric?.gaps ?? 0) > 0 : Boolean(project.repository_url))
+    return matchesQuery && matchesFilter
+  })
 
   return (
     <section className="section-container projects-workspace" aria-labelledby="projects-heading">
       {!activeProjectId ? (
         <>
-          <div className="section-header projects-heading-row">
-            <div>
-              <h2 id="projects-heading">Projects</h2>
-              <p className="section-desc">Upload a project archive to review its documents, continuity gaps, risks, and setup guidance.</p>
+          <div className="projects-reference-heading">
+            <div className="projects-title-copy">
+              <div className="projects-title-line"><h2 id="projects-heading">Projects</h2><span className="projects-active-count"><i />{projects.length} {projects.length === 1 ? 'Repository' : 'Repositories'} Active</span></div>
+              <p className="section-desc">Upload a project archive to review its documents, continuity gaps, risks, and setup guidance. Sentinel telemetry dynamically verifies architectural integrity and knowledge retention.</p>
             </div>
-            <button className="primary-btn flex items-center gap-2" onClick={() => { setShowCreate(true); setUploadError(null) }}>
-              <UploadCloud size={16} /> Create Project
-            </button>
+            <div className="projects-heading-actions">
+              {managerMode && <button className="primary-btn" type="button" onClick={() => { setUploadError(null); setShowCreate(true) }}><Plus size={17} /> Create new project</button>}
+              <button className="projects-sync-link" type="button" onClick={() => { const linkedProject = projects.find((project) => project.repository_url); if (linkedProject) onSelectProject(linkedProject.id, linkedProject.name); else { setShowCreate(true); setUploadError(null) } }}><GitBranch size={17} />{projects.some((project) => project.repository_url) ? 'Review Git Repos' : 'Connect Git Repo'}</button>
+              <button className="primary-btn flex items-center gap-2" onClick={() => { setShowCreate(true); setUploadError(null) }}><Plus size={18} /> Create Project</button>
+            </div>
           </div>
           {loadError && <div className="error-banner" role="alert">{loadError}</div>}
+          {!loadingProjects && projects.length > 0 && <div className="projects-toolbar">
+            <label className="projects-quick-select"><FolderKanban size={17} /><span>Select project</span><select aria-label="Select a project" value="" onChange={(event) => { const project = projects.find((row) => row.id === event.target.value); if (project) onSelectProject(project.id, project.name) }}><option value="" disabled>Choose a project…</option>{projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}</select></label>
+            <label className="projects-filter-search"><Search size={17} /><input value={projectQuery} onChange={(event) => setProjectQuery(event.target.value)} placeholder="Filter repositories, architecture…" aria-label="Filter projects" /></label>
+            <div className="projects-filter-tabs" role="group" aria-label="Filter projects">
+              <button className={projectFilter === 'all' ? 'active' : ''} onClick={() => setProjectFilter('all')}>All ({projects.length})</button>
+              <button className={projectFilter === 'gaps' ? 'active' : ''} onClick={() => setProjectFilter('gaps')}>Critical Gaps ({projects.filter((project) => (metrics[project.id]?.gaps ?? 0) > 0).length})</button>
+              <button className={projectFilter === 'sync' ? 'active' : ''} onClick={() => setProjectFilter('sync')}>Active Sync ({projects.filter((project) => Boolean(project.repository_url)).length})</button>
+            </div>
+          </div>}
           {loadingProjects ? <LoadingState label="Loading projects…" /> : projects.length === 0 ? (
             <div className="project-empty-state">
               <FolderKanban size={34} aria-hidden="true" />
@@ -312,23 +331,34 @@ export const ProjectsView: React.FC<ProjectViewProps> = ({ userId, activeProject
             </div>
           ) : (
             <div className="project-card-grid">
-              {projects.map((project) => {
+              {visibleProjects.map((project) => {
                 const metric = metrics[project.id]
                 return (
-                  <button className="project-card" key={project.id} onClick={() => onSelectProject(project.id, project.name)}>
+                  <article className="project-card" key={project.id}>
+                    <button className="project-card-open" onClick={() => onSelectProject(project.id, project.name)} aria-label={`Review ${project.name}`}>
                     <div className="project-card-top"><FolderKanban size={20} /><span>{new Date(project.created_at).toLocaleDateString()}</span></div>
-                    <h3>{project.name}</h3>
+                    <div className="project-card-title-row"><h3>{project.name}</h3><span className={`project-grade ${metric?.grade ? 'assessed' : ''}`}>{metric?.grade ? `Grade ${metric.grade}` : 'Not assessed'}</span></div>
                     <p>{project.description || 'No project description provided.'}</p>
                     <div className="project-card-stats">
-                      <span>Integrity <strong>{metric?.integrity == null ? '—' : `${metric.integrity}%`}</strong></span>
-                      <span>Grade <strong>{metric?.grade || 'Not assessed'}</strong></span>
+                      <span>Continuity Integrity<strong>{metric?.integrity == null ? '—' : `${metric.integrity}%`}</strong></span>
+                      <span>Knowledge Coverage<strong>{metric?.radar == null ? '—' : `${metric.radar}%`}</strong></span>
                     </div>
-                    <div className="project-card-bottom"><span>{metric && (metric.radarAvailable || metric.sentinelAvailable) ? `${metric.radarAvailable ? `${metric.gaps} Radar gaps` : 'Radar unavailable'} · ${metric.sentinelAvailable ? `${metric.risks} Sentinel findings` : 'Sentinel unavailable'}` : metric ? 'Analysis status unavailable' : 'Analysis status loading'}</span><ChevronRight size={16} /></div>
-                  </button>
+                    <div className="project-card-status"><span className={metric?.integrity != null && metric.integrity >= 80 ? 'healthy' : 'attention'}>{metric?.integrity != null && metric.integrity >= 80 ? '● Stable continuity' : metric ? '● Continuity review' : '● Assessment loading'}</span><small>{metric && (metric.radarAvailable || metric.sentinelAvailable) ? `${metric.radarAvailable ? `${metric.gaps} Radar gaps` : 'Radar unavailable'} · ${metric.sentinelAvailable ? `${metric.risks} Sentinel findings` : 'Sentinel unavailable'}` : 'Live analysis status unavailable'}</small></div>
+                    </button>
+                    <div className="project-card-actions"><button onClick={() => onSelectProject(project.id, project.name)}>Review Dossier <ChevronRight size={16} /></button><button aria-label={`Open knowledge graph for ${project.name}`} onClick={() => onOpenModule('knowledge', project.id, project.name)}><GitBranch size={17} /></button></div>
+                  </article>
                 )
               })}
+              {visibleProjects.length === 0 && <div className="projects-no-results">No projects match this search and filter.</div>}
             </div>
           )}
+          {projects.length > 0 && <div className="projects-lower-grid">
+            <section className="project-panel projects-ingest-panel">
+              <div className="project-panel-heading"><div><h3><UploadCloud size={20} /> Ingest Project Repository</h3><p>Upload a ZIP archive for Synora to index and analyze.</p></div><span className="projects-active-count"><i />Secure archive intake</span></div>
+              <button className="project-dropzone projects-inline-dropzone" onClick={() => { setShowCreate(true); setUploadError(null) }}><FileArchive size={27} /><strong>Drop project archive or git bundles here</strong><span>ZIP archive · up to 50 MB · private files excluded</span><span className="projects-browse-action">Browse Local Files</span></button>
+            </section>
+            <section className="project-panel projects-sentinel-panel"><h3><ShieldAlert size={20} /> Sentinel Deep Scan Engine</h3><p>Continuously evaluates repository codebases for continuity gaps and missing handover documentation.</p><div className="projects-engine-row"><Radar size={18} /><span><strong>Continuity Gap Detection</strong><small>Active Radar gaps across loaded projects</small></span><b>{projects.reduce((sum, project) => sum + (metrics[project.id]?.gaps ?? 0), 0)}</b></div><div className="projects-engine-row"><ShieldAlert size={18} /><span><strong>Sentinel Findings</strong><small>Current findings from available scans</small></span><b>{projects.reduce((sum, project) => sum + (metrics[project.id]?.risks ?? 0), 0)}</b></div><small className="projects-engine-note">Counts reflect the latest available service responses.</small></section>
+          </div>}
         </>
       ) : (
         <>
@@ -338,11 +368,14 @@ export const ProjectsView: React.FC<ProjectViewProps> = ({ userId, activeProject
               <h2 id="projects-heading">{selectedProject?.name || projects.find((p) => p.id === activeProjectId)?.name || 'Project'}</h2>
               <p className="section-desc">{selectedProject?.description || 'Project health and uploaded archive analysis.'}</p>
             </div>
-            <label className="project-switcher-label">Switch project
-              <select value={activeProjectId} onChange={(event) => { const id = event.target.value; onSelectProject(id, projects.find((project) => project.id === id)?.name) }} aria-label="Switch project">
-                {projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}
-              </select>
-            </label>
+            <div className="project-detail-actions">
+              <label className="project-switcher-label">Switch project
+                <select value={activeProjectId} onChange={(event) => { const id = event.target.value; onSelectProject(id, projects.find((project) => project.id === id)?.name) }} aria-label="Switch project">
+                  {projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}
+                </select>
+              </label>
+              {managerMode && <button className="primary-btn project-create-action" type="button" onClick={() => { setUploadError(null); setShowCreate(true) }}><Plus size={16} /> Create new project</button>}
+            </div>
           </div>
           {detailError && <div className="error-banner" role="alert">{detailError}</div>}
           {detailLoading ? <LoadingState label="Loading project analysis…" /> : (

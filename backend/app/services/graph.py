@@ -137,6 +137,41 @@ class GraphService:
             nodes.append(doc_node)
             node_ids.add(doc.id)
 
+        # Add persisted document chunks so the graph shows the actual ingestion
+        # path from each source file into the text units used for extraction.
+        document_ids = [doc.id for doc in documents]
+        document_project_ids = {doc.id: doc.project_id for doc in documents}
+        chunks = (
+            db.query(DocumentChunk)
+            .filter(DocumentChunk.document_id.in_(document_ids))
+            .order_by(DocumentChunk.document_id, DocumentChunk.chunk_index)
+            .all()
+            if document_ids else []
+        )
+        for chunk in chunks:
+            chunk_node = GraphNode(
+                id=chunk.id,
+                label=f"Chunk {chunk.chunk_index + 1:02d}",
+                node_type="chunk",
+                category="source_chunk",
+                details=f"Stored text segment · {chunk.token_count or 0} tokens"
+                + (f" · page {chunk.page_number}" if chunk.page_number else ""),
+                owner=None,
+                confidence_score=1.0,
+                verification_status="indexed",
+                document_id=chunk.document_id,
+                chunk_id=chunk.id,
+                source_quote=None,
+                project_id=document_project_ids.get(chunk.document_id),
+                metadata_tags={
+                    "chunk_index": chunk.chunk_index,
+                    "page_number": chunk.page_number,
+                    "token_count": chunk.token_count,
+                },
+            )
+            nodes.append(chunk_node)
+            node_ids.add(chunk.id)
+
         # Add Source-Supported Owner Nodes
         for owner_name, owner_id in owner_to_id.items():
             if owner_id not in node_ids:
@@ -199,8 +234,28 @@ class GraphService:
                 meta=rel.metadata_tags,
             )
 
+        # A chunk belongs to the document record that produced it. This edge
+        # is backed by DocumentChunk.document_id and does not infer semantics.
+        for chunk in chunks:
+            add_edge(
+                edge_id=f"chunkin-{chunk.id}-{chunk.document_id}",
+                src=chunk.id,
+                tgt=chunk.document_id,
+                rel="PART_OF",
+                meta={"chunk_index": chunk.chunk_index, "source": "document_chunk"},
+            )
+
         # B. Connect ExtractedKnowledge to its source Document via DOCUMENTED_IN
         for kn in knowledge_items:
+            if kn.chunk_id and kn.chunk_id in node_ids:
+                add_edge(
+                    edge_id=f"chunk-evidence-{kn.id}-{kn.chunk_id}",
+                    src=kn.id,
+                    tgt=kn.chunk_id,
+                    rel="SUPPORTED_BY",
+                    conf=kn.confidence_score,
+                    meta={"source": "extracted_knowledge.chunk_id"},
+                )
             if kn.document_id and kn.document_id in node_ids:
                 add_edge(
                     edge_id=f"docin-{kn.id}-{kn.document_id}",

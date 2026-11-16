@@ -18,6 +18,8 @@ services:
         sync: false
       - key: GEMINI_MODEL
         value: gemini-flash-lite-latest
+      - key: LLM_PROVIDER
+        value: gemini
       - key: EMBEDDING_PROVIDER
         value: gemini
       - key: EMBEDDING_MODEL

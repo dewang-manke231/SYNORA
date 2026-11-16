@@ -1,22 +1,20 @@
 import React, { useState, useEffect } from 'react'
 import type {
   KnowledgeNode,
-  LLMStatus,
+  AssigneeUser,
+  HandoverItem,
   DocumentItem,
   GraphData,
   GraphNode,
-  KnowledgeQueryResponse,
-  EmbeddingStatus,
 } from '../types'
 import {
-  fetchLLMStatus,
-  fetchEmbeddingStatus,
   fetchDocuments,
+  fetchEligibleAssignees,
+  fetchHandovers,
   extractKnowledgeFromDocument,
   verifyKnowledgeNode,
   fetchKnowledgeNodes,
   fetchKnowledgeGraph,
-  queryKnowledgeAssistant,
   fetchProjects,
 } from '../services/api'
 import {
@@ -33,24 +31,33 @@ import {
   Quote,
   FileText,
   ShieldAlert,
-  Cpu,
-  Bot,
-  Send,
   HelpCircle,
-  Clock,
   ArrowRight,
   Database,
+  Target,
+  Clock3,
 } from 'lucide-react'
 
 interface KnowledgeViewProps {
   nodes: KnowledgeNode[]
   onRefreshNodes?: () => void
   projectId?: string
+  currentUserName?: string
+  canManage?: boolean
 }
 
-type SubTab = 'graph' | 'assistant' | 'cards'
+type SubTab = 'graph' | 'roadmap' | 'cards'
+type GraphCategory = 'decisions' | 'documents' | 'chunks' | 'tasks' | 'owners'
 
-export const KnowledgeView: React.FC<KnowledgeViewProps> = ({ nodes: initialNodes, onRefreshNodes, projectId }) => {
+const graphCategories: Array<{ id: GraphCategory; label: string; color: string; nodeTypes: string[] }> = [
+  { id: 'decisions', label: 'Decisions', color: '#818cf8', nodeTypes: ['decision'] },
+  { id: 'documents', label: 'Docs', color: '#34d399', nodeTypes: ['document'] },
+  { id: 'chunks', label: 'Chunks', color: '#fbbf24', nodeTypes: ['chunk'] },
+  { id: 'tasks', label: 'Tasks', color: '#38bdf8', nodeTypes: ['task'] },
+  { id: 'owners', label: 'Owners', color: '#22d3ee', nodeTypes: ['owner'] },
+]
+
+export const KnowledgeView: React.FC<KnowledgeViewProps> = ({ nodes: initialNodes, onRefreshNodes, projectId, currentUserName = 'Synora user', canManage = false }) => {
   // Navigation sub-tabs
   const [activeSubTab, setActiveSubTab] = useState<SubTab>('graph')
 
@@ -61,12 +68,7 @@ export const KnowledgeView: React.FC<KnowledgeViewProps> = ({ nodes: initialNode
   const [search, setSearch] = useState('')
 
   // Persona switcher
-  const [userRole, setUserRole] = useState<'manager' | 'engineer'>('manager')
-  const [actorName, setActorName] = useState('Sarah Connor (Engineering Director)')
-
-  // Provider Statuses
-  const [llmStatus, setLlmStatus] = useState<LLMStatus | null>(null)
-  const [embStatus, setEmbStatus] = useState<EmbeddingStatus | null>(null)
+  const actorName = currentUserName
 
   // Document extraction modal
   const [showExtractModal, setShowExtractModal] = useState(false)
@@ -91,22 +93,35 @@ export const KnowledgeView: React.FC<KnowledgeViewProps> = ({ nodes: initialNode
   const [graphData, setGraphData] = useState<GraphData | null>(null)
   const [graphLoading, setGraphLoading] = useState(true)
   const [graphError, setGraphError] = useState<string | null>(null)
-  const [graphProjectFilter, setGraphProjectFilter] = useState<string>(projectId || 'all')
+  const [graphProjectFilter, setGraphProjectFilter] = useState<string>(projectId || '')
   const [availableProjects, setAvailableProjects] = useState<Array<{ id: string; name: string }>>([])
   const [selectedGraphNode, setSelectedGraphNode] = useState<GraphNode | null>(null)
-
-  // ==========================================
-  // Module 4: AI Knowledge Assistant State
-  // ==========================================
-  const [assistantProject, setAssistantProject] = useState<string>(projectId || '')
-  const [assistantQuery, setAssistantQuery] = useState('')
-  const [assistantLoading, setAssistantLoading] = useState(false)
-  const [assistantResponse, setAssistantResponse] = useState<KnowledgeQueryResponse | null>(null)
-  const [similarityThreshold, setSimilarityThreshold] = useState<number>(0.65)
+  const [activeGraphCategory, setActiveGraphCategory] = useState<GraphCategory | null>(null)
+  const [eligibleAssignees, setEligibleAssignees] = useState<AssigneeUser[]>([])
+  const [selectedAssigneeId, setSelectedAssigneeId] = useState('')
+  const [assignmentSaving, setAssignmentSaving] = useState(false)
+  const [memoryDocuments, setMemoryDocuments] = useState<DocumentItem[]>([])
+  const [memoryDocumentsLoading, setMemoryDocumentsLoading] = useState(false)
+  const [memoryDocumentsError, setMemoryDocumentsError] = useState<string | null>(null)
+  const [roadmapHandovers, setRoadmapHandovers] = useState<HandoverItem[]>([])
+  const [roadmapLoading, setRoadmapLoading] = useState(false)
+  const [roadmapError, setRoadmapError] = useState<string | null>(null)
 
   useEffect(() => {
     setNodes(initialNodes)
   }, [initialNodes])
+
+  useEffect(() => {
+    if (!canManage) return
+    fetchEligibleAssignees().then(setEligibleAssignees).catch((error) => {
+      console.error('Failed to load project assignees', error)
+      setEligibleAssignees([])
+    })
+  }, [canManage])
+
+  useEffect(() => {
+    setSelectedAssigneeId(eligibleAssignees.find((user) => user.full_name === selectedGraphNode?.owner)?.id || (selectedGraphNode?.owner ? '__current__' : ''))
+  }, [eligibleAssignees, selectedGraphNode?.id, selectedGraphNode?.owner])
 
   useEffect(() => {
     let cancelled = false
@@ -114,39 +129,58 @@ export const KnowledgeView: React.FC<KnowledgeViewProps> = ({ nodes: initialNode
       if (cancelled) return
       const choices = projects.map(({ id, name }) => ({ id, name }))
       setAvailableProjects(choices)
-      const target = projectId && choices.some((p) => p.id === projectId) ? projectId : 'all'
+      const target = projectId && choices.some((p) => p.id === projectId) ? projectId : ''
       setGraphProjectFilter(target)
-      setAssistantProject(projectId && choices.some((p) => p.id === projectId) ? projectId : choices[0]?.id || '')
     }).catch(() => { if (!cancelled) setAvailableProjects([]) })
     return () => { cancelled = true }
   }, [projectId])
 
   useEffect(() => {
-    if (activeSubTab === 'assistant') loadProvidersStatus()
-  }, [activeSubTab])
-
-  useEffect(() => {
-    if (!graphProjectFilter) return
+    if (!graphProjectFilter) {
+      setGraphData(null)
+      setMemoryDocuments([])
+      setRoadmapHandovers([])
+      setGraphLoading(false)
+      setRoadmapLoading(false)
+      return
+    }
     void loadGraph()
+    void loadMemoryDocuments()
+    void loadRoadmap()
   }, [graphProjectFilter])
 
   useEffect(() => {
     if (projectId) {
       setGraphProjectFilter(projectId)
-      setAssistantProject(projectId)
     }
   }, [projectId])
 
-  const loadProvidersStatus = async () => {
+  const loadMemoryDocuments = async () => {
+    setMemoryDocumentsLoading(true)
+    setMemoryDocumentsError(null)
     try {
-      const [lStatus, eStatus] = await Promise.all([
-        fetchLLMStatus().catch(() => null),
-        fetchEmbeddingStatus().catch(() => null),
-      ])
-      if (lStatus) setLlmStatus(lStatus)
-      if (eStatus) setEmbStatus(eStatus)
+      const docs = await fetchDocuments({ project_id: graphProjectFilter })
+      setMemoryDocuments(docs)
     } catch (err) {
-      console.warn('Failed loading provider statuses:', err)
+      console.error('Failed to load memory source documents', err)
+      setMemoryDocuments([])
+      setMemoryDocumentsError(err instanceof Error ? err.message : 'Document source records could not be loaded.')
+    } finally {
+      setMemoryDocumentsLoading(false)
+    }
+  }
+
+  const loadRoadmap = async () => {
+    setRoadmapLoading(true)
+    setRoadmapError(null)
+    try {
+      const handovers = await fetchHandovers(undefined, undefined, graphProjectFilter)
+      setRoadmapHandovers(handovers)
+    } catch (error) {
+      setRoadmapHandovers([])
+      setRoadmapError(error instanceof Error ? error.message : 'Project roadmap records could not be loaded.')
+    } finally {
+      setRoadmapLoading(false)
     }
   }
 
@@ -169,7 +203,7 @@ export const KnowledgeView: React.FC<KnowledgeViewProps> = ({ nodes: initialNode
     setShowExtractModal(true)
     setDocsLoading(true)
     try {
-      const docs = await fetchDocuments()
+      const docs = await fetchDocuments(graphProjectFilter ? { project_id: graphProjectFilter } : undefined)
       setDocuments(docs)
       if (docs.length > 0) {
         setSelectedDocId(docs[0].id)
@@ -193,6 +227,7 @@ export const KnowledgeView: React.FC<KnowledgeViewProps> = ({ nodes: initialNode
       })
       setShowExtractModal(false)
       loadGraph()
+      loadMemoryDocuments()
       if (onRefreshNodes) {
         onRefreshNodes()
       } else {
@@ -284,35 +319,29 @@ export const KnowledgeView: React.FC<KnowledgeViewProps> = ({ nodes: initialNode
     }
   }
 
-  // ==========================================
-  // RAG Assistant Query Handler
-  // ==========================================
-  const handleAssistantSubmit = async (e?: React.FormEvent, customQuery?: string) => {
-    if (e) e.preventDefault()
-    const q = customQuery || assistantQuery
-    if (!q.trim()) return
-    if (!assistantProject) {
-      setFeedbackMsg({ type: 'error', text: 'Select an authorized project before asking a question.' })
-      return
-    }
-
-    setAssistantLoading(true)
-    setAssistantResponse(null)
+  const handleAssignKnowledgeOwner = async () => {
+    if (!selectedGraphNode || !canManage) return
+    if (selectedAssigneeId === '__current__') return
+    const selectedAssignee = eligibleAssignees.find((user) => user.id === selectedAssigneeId)
+    const assignedName = selectedAssignee?.full_name || ''
+    setAssignmentSaving(true)
     try {
-      const res = await queryKnowledgeAssistant({
-        project_id: assistantProject,
-        query: q.trim(),
-        similarity_threshold: similarityThreshold,
-        top_k: 4,
+      const updated = await verifyKnowledgeNode(selectedGraphNode.id, {
+        action: 'modified',
+        reviewer_name: actorName,
+        notes: assignedName ? `Assigned work to ${assignedName} from the Knowledge Graph.` : 'Removed the employee assignment from the Knowledge Graph.',
+        modified_owner: assignedName,
       })
-      setAssistantResponse(res)
-    } catch (err: any) {
-      setFeedbackMsg({
-        type: 'error',
-        text: err.message || 'Assistant query failed'
-      })
+      const refreshedNode = { ...selectedGraphNode, owner: updated.owner, verification_status: updated.verification_status || selectedGraphNode.verification_status }
+      setSelectedGraphNode(refreshedNode)
+      setGraphData((current) => current ? { ...current, nodes: current.nodes.map((node) => node.id === updated.id ? refreshedNode : node) } : current)
+      setFeedbackMsg({ type: 'success', text: assignedName ? `Assigned ${selectedGraphNode.label} to ${assignedName}.` : `Removed the assignment from ${selectedGraphNode.label}.` })
+      void loadGraph()
+      if (onRefreshNodes) onRefreshNodes()
+    } catch (error) {
+      setFeedbackMsg({ type: 'error', text: error instanceof Error ? error.message : 'Could not update this assignment.' })
     } finally {
-      setAssistantLoading(false)
+      setAssignmentSaving(false)
     }
   }
 
@@ -341,6 +370,8 @@ export const KnowledgeView: React.FC<KnowledgeViewProps> = ({ nodes: initialNode
         return '#38bdf8' // Blue
       case 'document':
         return '#34d399' // Emerald
+      case 'chunk':
+        return '#fbbf24' // Amber
       case 'blocker':
         return '#f87171' // Red
       case 'dependency':
@@ -366,65 +397,49 @@ export const KnowledgeView: React.FC<KnowledgeViewProps> = ({ nodes: initialNode
     }
   }
 
+  const processedDocuments = memoryDocuments.filter((doc) => ['processed', 'completed'].includes(doc.processing_status)).length
+  const chunkTotal = memoryDocuments.reduce((total, doc) => total + (doc.chunk_count || 0), 0)
+  const extractedEntities = (graphData?.nodes || []).filter((node) => node.node_type !== 'document' && node.node_type !== 'owner')
+  const groundedEntities = extractedEntities.filter((node) => Boolean(node.document_id || node.chunk_id)).length
+  const roadmapCompletedTasks = roadmapHandovers.reduce((total, handover) => total + (handover.completed_tasks?.length || 0), 0)
+  const roadmapPendingTasks = roadmapHandovers.reduce((total, handover) => total + (handover.pending_tasks?.length || 0), 0)
+  const roadmapProgress = roadmapCompletedTasks + roadmapPendingTasks > 0 ? Math.round(roadmapCompletedTasks / (roadmapCompletedTasks + roadmapPendingTasks) * 100) : null
+  const roadmapKnowledgeTasks = (graphData?.nodes || []).filter((node) => node.node_type === 'task')
+  const categoryNodes = activeGraphCategory && graphData
+    ? graphData.nodes.filter((node) => graphCategories.find((category) => category.id === activeGraphCategory)?.nodeTypes.includes(node.node_type))
+    : []
+  const isNodeInActiveCategory = (node: GraphNode) => !activeGraphCategory || graphCategories.find((category) => category.id === activeGraphCategory)?.nodeTypes.includes(node.node_type) === true
+  const nodeAssignmentSummary = (node: GraphNode) => {
+    if (!graphData) return ''
+    const connectedEdges = graphData.edges.filter((edge) => edge.source === node.id || edge.target === node.id)
+    if (node.node_type === 'owner') {
+      const ownedWork = connectedEdges.map((edge) => graphData.nodes.find((item) => item.id === (edge.source === node.id ? edge.target : edge.source))).filter((item): item is GraphNode => Boolean(item && item.node_type !== 'document' && item.node_type !== 'chunk'))
+      return ownedWork.length ? `Maintains: ${ownedWork.map((item) => item.label).join(', ')}` : 'No assigned work is recorded for this employee'
+    }
+    const assignedOwner = node.owner || connectedEdges.map((edge) => graphData.nodes.find((item) => item.id === (edge.source === node.id ? edge.target : edge.source))).find((item) => item?.node_type === 'owner')?.label
+    return assignedOwner ? `Assigned employee: ${assignedOwner}` : 'No employee assignment recorded'
+  }
+
   return (
     <div className="section-container">
-      {/* Platform Header with Provider Badges and Persona Switcher */}
+      {/* Document memory workspace header */}
       <div className="section-header">
         <div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', flexWrap: 'wrap' }}>
-            <h2>Institutional Memory & AI Knowledge Engine</h2>
-            {llmStatus && (
-              <span
-                className={`llm-indicator-pill ${llmStatus.configured ? 'live' : 'mock'}`}
-                title={llmStatus.message}
-              >
-                <Cpu size={12} />
-                <span>
-                  LLM: {llmStatus.provider.toUpperCase()}{' '}
-                  {llmStatus.configured ? `(${llmStatus.model})` : '[Safe Deterministic Fallback]'}
-                </span>
-              </span>
-            )}
-            {embStatus && (
-              <span
-                className="llm-indicator-pill mock"
-                style={{ background: 'rgba(52, 211, 153, 0.1)', borderColor: 'rgba(52, 211, 153, 0.3)', color: '#34d399' }}
-                title={embStatus.message}
-              >
-                <Database size={12} />
-                <span>Vector: {embStatus.dimension}D Dense</span>
-              </span>
-            )}
-          </div>
-          <p className="section-desc">
-            Connects extracted architecture decisions, documents, tasks, and attested maintainers into a relational graph and grounded AI assistant.
-          </p>
+          <h2>Document Memory Graph</h2>
+          <p className="section-desc">Follow indexed project files through stored chunks, extracted knowledge, and evidence-backed graph relationships.</p>
         </div>
 
         <div style={{ display: 'flex', gap: '0.75rem', alignItems: 'center' }}>
-          {/* Persona selector */}
-          <div className="role-switcher" style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', background: '#f8fafc', padding: '0.35rem 0.75rem', borderRadius: '6px', border: '1px solid #e2e8f0' }}>
-            <User size={15} color="#475569" />
-            <select
-              value={userRole}
-              onChange={(e) => {
-                const role = e.target.value as 'manager' | 'engineer'
-                setUserRole(role)
-                setActorName(role === 'manager' ? 'Sarah Connor (Engineering Director)' : 'Alex Chen (Staff Engineer)')
-              }}
-              style={{ border: 'none', background: 'transparent', fontWeight: 600, color: '#1e293b', fontSize: '0.85rem' }}
-            >
-              <option value="manager">Reviewing Manager (Sarah Connor)</option>
-              <option value="engineer">Viewing Engineer (Alex Chen)</option>
-            </select>
-          </div>
+          <span className="knowledge-reviewer"><User size={15} /> {canManage ? 'Manager' : 'Employee'} · {currentUserName}</span>
 
           <button
             className="btn btn-primary"
             onClick={handleOpenExtractModal}
+            disabled={!graphProjectFilter}
+            title={graphProjectFilter ? 'Extract knowledge from a document in this project' : 'Select a project before extracting document knowledge'}
             style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}
           >
-            <Sparkles size={16} />
+            <FileText size={16} />
             <span>Extract from Document</span>
           </button>
         </div>
@@ -447,7 +462,7 @@ export const KnowledgeView: React.FC<KnowledgeViewProps> = ({ nodes: initialNode
         </div>
       )}
 
-      {/* Sub-Tabs: Graph vs Assistant vs Cards */}
+      {/* Memory graph and verification views */}
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1.25rem' }}>
         <div className="view-subtabs">
           <button
@@ -458,11 +473,11 @@ export const KnowledgeView: React.FC<KnowledgeViewProps> = ({ nodes: initialNode
             <span>Memory Graph Explorer (Module 3)</span>
           </button>
           <button
-            className={`subtab-btn ${activeSubTab === 'assistant' ? 'active' : ''}`}
-            onClick={() => setActiveSubTab('assistant')}
+            className={`subtab-btn ${activeSubTab === 'roadmap' ? 'active' : ''}`}
+            onClick={() => setActiveSubTab('roadmap')}
           >
-            <Bot size={15} />
-            <span>AI Knowledge Assistant (Module 4)</span>
+            <Target size={15} />
+            <span>Project Roadmap</span>
           </button>
           <button
             className={`subtab-btn ${activeSubTab === 'cards' ? 'active' : ''}`}
@@ -473,20 +488,27 @@ export const KnowledgeView: React.FC<KnowledgeViewProps> = ({ nodes: initialNode
           </button>
         </div>
 
-        {activeSubTab === 'graph' && (
+        {(activeSubTab === 'graph' || activeSubTab === 'roadmap') && (
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-            <span style={{ fontSize: '0.82rem', color: '#64748b', fontWeight: 600 }}>Scope:</span>
+            <label htmlFor="knowledge-project-scope" style={{ fontSize: '0.82rem', color: '#a8bcb7', fontWeight: 600 }}>Project</label>
             <select
+              id="knowledge-project-scope"
               value={graphProjectFilter}
-              onChange={(e) => setGraphProjectFilter(e.target.value)}
+              onChange={(e) => {
+                setGraphProjectFilter(e.target.value)
+                setActiveGraphCategory(null)
+                setSelectedGraphNode(null)
+                setGraphData(null)
+                setMemoryDocuments([])
+                setRoadmapHandovers([])
+              }}
               disabled={Boolean(projectId)}
               className="form-control"
+              aria-label="Select project for the knowledge graph"
               style={{ fontSize: '0.82rem', padding: '0.35rem 0.65rem' }}
             >
-              {projectId ? <option value={projectId}>{graphData?.project_name || 'Selected Project'}</option> : <>
-                <option value="all">All Projects (Authorized)</option>
-                {availableProjects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}
-              </>}
+              <option value="">Select a project</option>
+              {availableProjects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}
             </select>
           </div>
         )}
@@ -495,7 +517,37 @@ export const KnowledgeView: React.FC<KnowledgeViewProps> = ({ nodes: initialNode
       {/* ========================================================================= */}
       {/* SUB-TAB 1: ORGANIZATIONAL MEMORY GRAPH EXPLORER (MODULE 3) */}
       {/* ========================================================================= */}
-      {activeSubTab === 'graph' && (
+      {activeSubTab === 'graph' && !graphProjectFilter && (
+        <div className="memory-project-prompt"><Network size={28} /><h3>Select a project to build its memory graph</h3><p>Document status, stored chunks, extracted knowledge, and verified connections will load for the selected project.</p></div>
+      )}
+      {activeSubTab === 'graph' && Boolean(graphProjectFilter) && (
+        <>
+        <section className="memory-flow" aria-label="Document memory flow">
+          <div className="memory-flow-heading">
+            <div><span>DOCUMENT MEMORY FLOW</span><h3>How project files become connected knowledge</h3></div>
+            <small>{graphData?.project_name || 'Selected project scope'} · live records</small>
+          </div>
+          <div className="memory-flow-stages">
+            <article><span className="memory-flow-index">01</span><FileText size={18} /><small>Source documents</small><strong>{memoryDocumentsLoading ? '…' : memoryDocuments.length}</strong><em>{processedDocuments} processed · {memoryDocuments.filter((doc) => doc.processing_status === 'failed').length} failed</em></article>
+            <ArrowRight className="memory-flow-arrow" size={18} />
+            <article><span className="memory-flow-index">02</span><Layers size={18} /><small>Stored text chunks</small><strong>{memoryDocumentsLoading ? '…' : chunkTotal}</strong><em>Chunk counts from document records</em></article>
+            <ArrowRight className="memory-flow-arrow" size={18} />
+            <article><span className="memory-flow-index">03</span><Network size={18} /><small>Extracted knowledge</small><strong>{graphData ? extractedEntities.length : '…'}</strong><em>{groundedEntities} with document or chunk source</em></article>
+            <ArrowRight className="memory-flow-arrow" size={18} />
+            <article><span className="memory-flow-index">04</span><Database size={18} /><small>Grounded relationships</small><strong>{graphData?.total_edges ?? '…'}</strong><em>Persisted links in the graph</em></article>
+          </div>
+          <div className="memory-document-list">
+            <div className="memory-document-list-heading"><b>Indexed files</b><span>{memoryDocumentsLoading ? 'Loading source records…' : `${memoryDocuments.length} in scope`}</span></div>
+            {!memoryDocumentsLoading && memoryDocumentsError ? <p role="alert">{memoryDocumentsError}</p> : null}
+            {!memoryDocumentsLoading && !memoryDocumentsError && memoryDocuments.length === 0 ? <p>No project documents are indexed in this scope yet.</p> : null}
+            {!memoryDocumentsError && memoryDocuments.map((doc) => {
+              const docNode = graphData?.nodes.find((node) => node.id === doc.id)
+              return <button key={doc.id} type="button" onClick={() => docNode && setSelectedGraphNode(docNode)} disabled={!docNode} title={docNode ? 'Focus this document in the memory graph' : 'Document has no graph node yet'}>
+                <FileText size={15} /><span><b>{doc.filename}</b><small>{doc.processing_status} · {doc.chunk_count} chunks</small></span><i className={`memory-document-status ${doc.processing_status}`}>{doc.processing_status}</i>
+              </button>
+            })}
+          </div>
+        </section>
         <div className="graph-container">
           {/* Main Visual SVG Graph Canvas */}
           <div className="graph-canvas-wrapper">
@@ -510,24 +562,27 @@ export const KnowledgeView: React.FC<KnowledgeViewProps> = ({ nodes: initialNode
                 </span>
               </div>
 
-              {/* Node Type Legend */}
               <div className="graph-legend">
-                <div className="legend-item">
-                  <span className="legend-dot" style={{ backgroundColor: '#818cf8' }} />
-                  <span>Decisions</span>
-                </div>
-                <div className="legend-item">
-                  <span className="legend-dot" style={{ backgroundColor: '#34d399' }} />
-                  <span>Docs</span>
-                </div>
-                <div className="legend-item">
-                  <span className="legend-dot" style={{ backgroundColor: '#38bdf8' }} />
-                  <span>Tasks</span>
-                </div>
-                <div className="legend-item">
-                  <span className="legend-dot" style={{ backgroundColor: '#22d3ee' }} />
-                  <span>Owners</span>
-                </div>
+                {graphCategories.map((category) => {
+                  const count = graphData?.nodes.filter((node) => category.nodeTypes.includes(node.node_type)).length || 0
+                  return <button
+                    type="button"
+                    key={category.id}
+                    className={`legend-item graph-legend-filter ${activeGraphCategory === category.id ? 'active' : ''}`}
+                    aria-pressed={activeGraphCategory === category.id}
+                    title={`Show ${count} ${category.label.toLowerCase()} in this project`}
+                    onClick={() => {
+                      const nextCategory = activeGraphCategory === category.id ? null : category.id
+                      setActiveGraphCategory(nextCategory)
+                      if (nextCategory && graphData) {
+                        setSelectedGraphNode(graphData.nodes.find((node) => category.nodeTypes.includes(node.node_type)) || null)
+                      }
+                    }}
+                  >
+                    <span className="legend-dot" style={{ backgroundColor: category.color }} />
+                    <span>{category.label}</span><b>{count}</b>
+                  </button>
+                })}
               </div>
             </div>
 
@@ -573,8 +628,11 @@ export const KnowledgeView: React.FC<KnowledgeViewProps> = ({ nodes: initialNode
                     if (!srcPos || !tgtPos) return null
 
                     const isConnected = selectedGraphNode && (edge.source === selectedGraphNode.id || edge.target === selectedGraphNode.id)
-                    const strokeColor = isConnected ? '#818cf8' : 'rgba(148, 163, 184, 0.35)'
-                    const strokeWidth = isConnected ? 2.5 : 1.2
+                    const sourceNode = graphData.nodes.find((node) => node.id === edge.source)
+                    const targetNode = graphData.nodes.find((node) => node.id === edge.target)
+                    const categoryConnected = activeGraphCategory && (Boolean(sourceNode && isNodeInActiveCategory(sourceNode)) || Boolean(targetNode && isNodeInActiveCategory(targetNode)))
+                    const strokeColor = isConnected || categoryConnected ? '#72f4e5' : activeGraphCategory ? 'rgba(72, 213, 198, 0.08)' : 'rgba(72, 213, 198, 0.62)'
+                    const strokeWidth = isConnected ? 3 : categoryConnected ? 2.4 : 1.8
 
                     // Midpoint for relationship label
                     const midX = (srcPos.x + tgtPos.x) / 2
@@ -621,7 +679,11 @@ export const KnowledgeView: React.FC<KnowledgeViewProps> = ({ nodes: initialNode
                       key={node.id}
                       transform={`translate(${pos.x}, ${pos.y})`}
                       onClick={() => setSelectedGraphNode(node)}
-                      style={{ cursor: 'pointer' }}
+                      role="button"
+                      tabIndex={0}
+                      aria-label={`Inspect ${node.node_type}: ${node.label}`}
+                      onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); setSelectedGraphNode(node) } }}
+                      style={{ cursor: 'pointer', opacity: isNodeInActiveCategory(node) ? 1 : 0.16, transition: 'opacity .18s ease' }}
                     >
                       {/* Selection Glow Ring */}
                       {isSelected && (
@@ -719,6 +781,25 @@ export const KnowledgeView: React.FC<KnowledgeViewProps> = ({ nodes: initialNode
                   </div>
                 )}
 
+                {!['document', 'chunk', 'owner'].includes(selectedGraphNode.node_type) && (
+                  <div className="inspector-section graph-work-assignment">
+                    <h4>Work assignment</h4>
+                    <p>{selectedGraphNode.owner ? `Currently assigned to ${selectedGraphNode.owner}` : 'No employee is assigned to this work item.'}</p>
+                    {canManage ? <>
+                      <label htmlFor="graph-work-assignee">Assign employee</label>
+                      <select id="graph-work-assignee" value={selectedAssigneeId} onChange={(event) => setSelectedAssigneeId(event.target.value)} disabled={!eligibleAssignees.length || assignmentSaving}>
+                        <option value="">Unassigned</option>
+                        {selectedAssigneeId === '__current__' && <option value="__current__">Keep current: {selectedGraphNode.owner}</option>}
+                        {eligibleAssignees.map((employee) => <option key={employee.id} value={employee.id}>{employee.full_name} · {employee.role}</option>)}
+                      </select>
+                      <button type="button" onClick={() => void handleAssignKnowledgeOwner()} disabled={assignmentSaving || selectedAssigneeId === '__current__' || (!selectedAssigneeId && !selectedGraphNode.owner) || !eligibleAssignees.length || (eligibleAssignees.find((employee) => employee.id === selectedAssigneeId)?.full_name || '') === (selectedGraphNode.owner || '')}>
+                        {assignmentSaving ? 'Saving assignment…' : !selectedAssigneeId ? 'Remove assignment' : selectedAssigneeId === '__current__' ? 'Keep assignment' : 'Save assignment'}
+                      </button>
+                      {!eligibleAssignees.length && <small>No eligible employees are available to assign in this workspace.</small>}
+                    </> : <small>Only managers can change work assignments.</small>}
+                  </div>
+                )}
+
                 {selectedGraphNode.source_quote && (
                   <div className="inspector-section">
                     <h4>Verbatim Source Grounding</h4>
@@ -786,203 +867,70 @@ export const KnowledgeView: React.FC<KnowledgeViewProps> = ({ nodes: initialNode
             )}
           </div>
         </div>
+        {activeGraphCategory && (
+          <section className="graph-category-results" aria-live="polite">
+            <header><div><span>PROJECT RECORDS</span><h3>{graphCategories.find((category) => category.id === activeGraphCategory)?.label} · {graphData?.project_name}</h3></div><b>{categoryNodes.length} found</b></header>
+            {categoryNodes.length ? <div className="graph-category-result-list">{categoryNodes.map((node) => {
+              const doc = memoryDocuments.find((item) => item.id === node.id)
+              const sourceDoc = node.node_type === 'chunk' ? memoryDocuments.find((item) => item.id === node.document_id) : undefined
+              const assignment = nodeAssignmentSummary(node)
+              const related = (graphData?.edges || []).filter((edge) => edge.source === node.id || edge.target === node.id).map((edge) => {
+                const otherId = edge.source === node.id ? edge.target : edge.source
+                const other = graphData?.nodes.find((item) => item.id === otherId)
+                return other ? `${edge.relation_type.replaceAll('_', ' ')} ${other.label}` : ''
+              }).filter(Boolean)
+              const summary = node.node_type === 'document'
+                ? `${doc?.processing_status || 'indexed'} · ${doc?.chunk_count ?? 0} stored chunks`
+                : node.node_type === 'chunk'
+                  ? `Source file: ${sourceDoc?.filename || 'Document record'} · ${node.details || 'Stored text chunk'}`
+                  : [node.details, assignment, related.join(' · ')].filter(Boolean).join(' · ')
+              return <button type="button" key={node.id} onClick={() => setSelectedGraphNode(node)} className={selectedGraphNode?.id === node.id ? 'selected' : ''}>
+                <span className="legend-dot" style={{ backgroundColor: getNodeColor(node.node_type) }} />
+                <span className="graph-result-copy"><b>{node.label}</b><small>{summary}</small></span>
+                <ArrowRight size={15} />
+              </button>
+            })}</div> : <p className="graph-category-empty">No {graphCategories.find((category) => category.id === activeGraphCategory)?.label.toLowerCase()} are recorded for this project yet. Results will appear here when matching project data is indexed.</p>}
+          </section>
+        )}
+        </>
       )}
 
-      {/* ========================================================================= */}
-      {/* SUB-TAB 2: AI KNOWLEDGE ASSISTANT (MODULE 4) */}
-      {/* ========================================================================= */}
-      {activeSubTab === 'assistant' && (
-        <div className="assistant-container">
-          <div className="assistant-search-box">
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-                <Bot size={20} color="#6366f1" />
-                <h3 style={{ margin: 0, fontSize: '1.05rem', color: '#f8fafc' }}>
-                  Ask Synora AI Knowledge Assistant
-                </h3>
-              </div>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '0.85rem' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
-                  <span style={{ fontSize: '0.75rem', color: '#94a3b8' }}>Min Similarity:</span>
-                  <input
-                    type="range"
-                    min="0.50"
-                    max="0.90"
-                    step="0.05"
-                    value={similarityThreshold}
-                    onChange={(e) => setSimilarityThreshold(parseFloat(e.target.value))}
-                    style={{ width: '80px', accentColor: '#6366f1' }}
-                    title={`Cosine threshold: ${(similarityThreshold * 100).toFixed(0)}%`}
-                  />
-                  <span style={{ fontSize: '0.75rem', color: '#c7d2fe', fontWeight: 600 }}>
-                    {(similarityThreshold * 100).toFixed(0)}%
-                  </span>
-                </div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-                  <span style={{ fontSize: '0.8rem', color: '#94a3b8' }}>Target Project:</span>
-                  <select
-                    value={assistantProject}
-                    onChange={(e) => setAssistantProject(e.target.value)}
-                    disabled={Boolean(projectId)}
-                    className="form-control"
-                    style={{ fontSize: '0.82rem', padding: '0.3rem 0.6rem' }}
-                  >
-                    {projectId ? <option value={projectId}>{availableProjects.find((p) => p.id === projectId)?.name || 'Selected Project'}</option> : availableProjects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}
-                  </select>
-                </div>
-              </div>
-            </div>
-
-            <form onSubmit={handleAssistantSubmit} className="assistant-input-row">
-              <input
-                type="text"
-                className="assistant-input"
-                placeholder="Ask any technical, architecture, or operational handover question..."
-                value={assistantQuery}
-                onChange={(e) => setAssistantQuery(e.target.value)}
-                disabled={assistantLoading}
-              />
-              <button
-                type="submit"
-                className="btn btn-primary"
-                disabled={assistantLoading || !assistantQuery.trim()}
-                style={{ padding: '0.85rem 1.4rem', display: 'flex', alignItems: 'center', gap: '0.45rem' }}
-              >
-                {assistantLoading ? (
-                  <span className="spinner" style={{ width: '16px', height: '16px' }} />
-                ) : (
-                  <>
-                    <Send size={15} />
-                    <span>Query</span>
-                  </>
-                )}
-              </button>
-            </form>
-
-            {/* Quick Sample Prompts */}
-            {!projectId && <div className="sample-queries">
-              <span style={{ fontSize: '0.75rem', color: '#64748b', fontWeight: 600 }}>Suggested Queries:</span>
-              <button
-                type="button"
-                className="sample-chip"
-                onClick={() => {
-                  setAssistantQuery('What is the Raft consensus heartbeat interval?')
-                  handleAssistantSubmit(undefined, 'What is the Raft consensus heartbeat interval?')
-                }}
-              >
-                Raft Heartbeat & Election Timeout
-              </button>
-              <button
-                type="button"
-                className="sample-chip"
-                onClick={() => {
-                  setAssistantQuery('How do we recover from a network partition in Payments?')
-                  handleAssistantSubmit(undefined, 'How do we recover from a network partition in Payments?')
-                }}
-              >
-                Quorum Recovery Runbook
-              </button>
-              <button
-                type="button"
-                className="sample-chip"
-                onClick={() => {
-                  setAssistantQuery('What are the quantum cryptographic teleportation codes?')
-                  handleAssistantSubmit(undefined, 'What are the quantum cryptographic teleportation codes?')
-                }}
-              >
-                Uncertainty Check (No Evidence Test)
-              </button>
-            </div>}
+      {activeSubTab === 'roadmap' && !graphProjectFilter && (
+        <div className="memory-project-prompt"><Target size={28} /><h3>Select a project to create its roadmap</h3><p>Existing handover tasks and recommended next actions will be organized into completed milestones and achievable next targets.</p></div>
+      )}
+      {activeSubTab === 'roadmap' && Boolean(graphProjectFilter) && (
+        <section className="project-roadmap" aria-label="Selected project roadmap">
+          <header className="project-roadmap-header">
+            <div><span>PROJECT ROADMAP</span><h2>{graphData?.project_name || availableProjects.find((project) => project.id === graphProjectFilter)?.name || 'Selected project'}</h2><p>Targets are built from this project’s handover tasks and next actions. No dates or milestones are fabricated.</p></div>
+            {roadmapProgress !== null && <div className="project-roadmap-progress"><strong>{roadmapProgress}%</strong><small>tracked work complete</small><i><em style={{ width: `${roadmapProgress}%` }} /></i></div>}
+          </header>
+          <div className="project-roadmap-metrics">
+            <article><CheckCircle2 size={17} /><span><b>{roadmapCompletedTasks}</b><small>Completed targets</small></span></article>
+            <article><Target size={17} /><span><b>{roadmapPendingTasks}</b><small>Next targets</small></span></article>
+            <article><Layers size={17} /><span><b>{roadmapHandovers.length}</b><small>Work streams</small></span></article>
           </div>
-
-          {/* Assistant Answer Card */}
-          {assistantResponse && (
-            <div className="assistant-response-card">
-              <div className="response-header">
-                <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem' }}>
-                  <span
-                    className={`grounded-badge ${
-                      !assistantResponse.is_grounded
-                        ? 'uncertain'
-                        : assistantResponse.has_verified_knowledge
-                        ? 'verified'
-                        : 'unverified'
-                    }`}
-                  >
-                    {!assistantResponse.is_grounded ? (
-                      <>
-                        <ShieldAlert size={12} />
-                        <span>Uncertainty Declared</span>
-                      </>
-                    ) : assistantResponse.has_verified_knowledge ? (
-                      <>
-                        <CheckCircle2 size={12} />
-                        <span>Grounded in Verified Project Docs</span>
-                      </>
-                    ) : (
-                      <>
-                        <AlertTriangle size={12} />
-                        <span>Grounded (Unverified Extraction)</span>
-                      </>
-                    )}
-                  </span>
-                  <span style={{ fontSize: '0.78rem', color: '#94a3b8' }}>
-                    Confidence: {(assistantResponse.confidence * 100).toFixed(0)}%
-                  </span>
-                </div>
-
-                <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', fontSize: '0.75rem', color: '#64748b' }}>
-                  <Clock size={12} />
-                  <span>Latency: {assistantResponse.processing_time_ms} ms</span>
-                </div>
-              </div>
-
-              {assistantResponse.uncertainty_warning && (
-                <div style={{ background: 'rgba(239, 68, 68, 0.08)', borderLeft: '3px solid #ef4444', padding: '0.65rem 0.85rem', borderRadius: '0 4px 4px 0', fontSize: '0.82rem', color: '#fca5a5' }}>
-                  {assistantResponse.uncertainty_warning}
-                </div>
-              )}
-
-              {/* Synthesized Answer Text */}
-              <div className="response-body">
-                {assistantResponse.answer}
-              </div>
-
-              {/* Structured Source Citations */}
-              {assistantResponse.citations.length > 0 && (
-                <div className="citations-block">
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', fontSize: '0.75rem', fontWeight: 700, color: '#94a3b8', textTransform: 'uppercase' }}>
-                    <Quote size={13} color="#6366f1" />
-                    <span>Verifiable Source Citations ({assistantResponse.citations.length})</span>
-                  </div>
-
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: '0.6rem' }}>
-                    {assistantResponse.citations.map((cit, idx) => (
-                      <div key={idx} className="citation-card">
-                        <div className="citation-meta">
-                          <span style={{ fontWeight: 600, color: '#f1f5f9' }}>
-                            [Doc: {cit.document_name} &bull; Chunk #{cit.chunk_index}]
-                          </span>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
-                            <span className={`verification-status-tag ${cit.verification_status}`}>
-                              {cit.verification_status}
-                            </span>
-                            <span style={{ color: '#818cf8', fontWeight: 600 }}>
-                              {(cit.similarity_score * 100).toFixed(0)}% Similarity
-                            </span>
-                          </div>
-                        </div>
-                        <p className="citation-snippet">
-                          "{cit.snippet}"
-                        </p>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-            </div>
-          )}
-        </div>
+          {roadmapLoading || graphLoading ? <div className="project-roadmap-empty"><span className="spinner" /><p>Loading project work and handover targets…</p></div>
+            : roadmapError ? <div className="project-roadmap-empty" role="alert"><p>{roadmapError}</p><button type="button" onClick={() => void loadRoadmap()}>Retry roadmap</button></div>
+              : roadmapHandovers.length === 0 && roadmapKnowledgeTasks.length === 0 ? <div className="project-roadmap-empty"><Target size={24} /><h3>No roadmap items are recorded yet</h3><p>Add handover tasks or recommended next actions for this project. The roadmap will show their real completion state here.</p></div>
+                : <>
+                {roadmapHandovers.length > 0 && <div className="project-roadmap-streams">{roadmapHandovers.map((handover) => {
+                  const completed = handover.completed_tasks || []
+                  const pending = handover.pending_tasks || []
+                  const total = completed.length + pending.length
+                  const streamProgress = total ? Math.round(completed.length / total * 100) : null
+                  return <article className="project-roadmap-stream" key={handover.id}>
+                    <header><div><span>WORK STREAM · {handover.status.replaceAll('_', ' ')}</span><h3>{handover.employee_name} <small>{handover.role}</small></h3></div><div className="project-roadmap-owner"><User size={14} /> {handover.assigned_to_name || handover.employee_name}</div></header>
+                    {streamProgress !== null && <div className="project-roadmap-stream-progress"><span>{completed.length} of {total} tracked tasks complete</span><b>{streamProgress}%</b><i><em style={{ width: `${streamProgress}%` }} /></i></div>}
+                    <div className="project-roadmap-target-columns">
+                      <section><h4><CheckCircle2 size={15} /> Completed milestones</h4>{completed.length ? <ul>{completed.map((task, index) => <li key={`${handover.id}-done-${index}`}><CheckCircle2 size={14} /><span>{task}</span></li>)}</ul> : <p>No completed tasks recorded.</p>}</section>
+                      <section><h4><Target size={15} /> Achievable next targets</h4>{pending.length ? <ul>{pending.map((task, index) => <li key={`${handover.id}-next-${index}`}><Clock3 size={14} /><span>{task}<small>Target date not recorded</small></span></li>)}</ul> : <p>No pending tasks recorded.</p>}</section>
+                    </div>
+                    {handover.recommended_next_actions?.length > 0 && <div className="project-roadmap-actions"><b>Recommended follow-up</b><ul>{handover.recommended_next_actions.map((action, index) => <li key={`${handover.id}-action-${index}`}>{action}</li>)}</ul></div>}
+                  </article>
+                })}</div>}
+                {roadmapKnowledgeTasks.length > 0 && <section className="project-roadmap-stream project-roadmap-knowledge-work"><header><div><span>TRACKED PROJECT WORK</span><h3>Knowledge graph tasks</h3></div><div className="project-roadmap-owner">{roadmapKnowledgeTasks.length} items</div></header><p>These tasks are documented in the project graph. Completion status is not recorded in the source data yet.</p><ul>{roadmapKnowledgeTasks.map((task) => <li key={task.id}><Target size={14} /><span><b>{task.label}</b><small>{task.owner ? `Assigned to ${task.owner}` : 'No owner recorded'} · {task.details || 'No additional task details'}</small></span></li>)}</ul></section>}
+                </>}
+        </section>
       )}
 
       {/* ========================================================================= */}
@@ -1119,7 +1067,7 @@ export const KnowledgeView: React.FC<KnowledgeViewProps> = ({ nodes: initialNode
                         <span>Owner: {node.owner || 'Unassigned'}</span>
                       </div>
 
-                      {userRole === 'manager' && (
+                      {canManage && (
                         <div className="verification-actions" style={{ display: 'flex', gap: '0.35rem' }}>
                           {node.verification_status !== 'verified' && (
                             <button

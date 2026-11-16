@@ -495,6 +495,7 @@ class SentinelService:
         db: Session,
         project_id: str,
         actor_name: str = "Sentinel Continuous Observer",
+        scan_id: Optional[str] = None,
     ) -> Tuple[int, List[SentinelEvent], Dict[str, Any]]:
         """
         Runs full Sentinel inspection across a project:
@@ -563,11 +564,21 @@ class SentinelService:
             entity_type="PROJECT",
             entity_id=project.id,
             details={
+                "scan_id": scan_id,
                 "project_name": project.name,
                 "actor_name": actor_name,
                 "new_findings_discovered": total_new,
                 "integrity_score": integrity_summary["integrity_score"],
                 "grade": integrity_summary["grade"],
+                "scanned_handovers_count": len(project.handovers or []),
+                "active_findings_count": db.query(SentinelEvent).filter(
+                    SentinelEvent.project_id == project.id,
+                    SentinelEvent.is_resolved == False,  # noqa: E712
+                ).count(),
+                "active_finding_ids": [event.id for event in db.query(SentinelEvent).filter(
+                    SentinelEvent.project_id == project.id,
+                    SentinelEvent.is_resolved == False,  # noqa: E712
+                ).all()],
             },
             timestamp=utc_now(),
         )
@@ -588,7 +599,8 @@ class SentinelService:
         """
         Remediate or resolve an identified Sentinel finding.
         Supports:
-        - 'resolve': marks finding resolved with resolution notes
+        - 'resolve' and 'dismiss': close a finding with a distinct audit action and manager note
+        - 'acknowledge': preserve the active finding while recording a manager follow-up note
         - 'request_changes': requests changes on associated handover and records manager critique
         """
         event = db.query(SentinelEvent).filter(SentinelEvent.id == risk_id).first()
@@ -598,11 +610,16 @@ class SentinelService:
         now = utc_now()
         timestamp_str = now.strftime("%Y-%m-%d %H:%M:%S UTC")
 
-        if action == "resolve":
+        if action in ("resolve", "dismiss"):
             event.is_resolved = True
             event.resolved_at = now
-            resolution_entry = f"[Remediated by {actor_name} on {timestamp_str}]: {notes or 'Verified and resolved.'}"
+            action_label = "Dismissed" if action == "dismiss" else "Remediated"
+            default_note = "Dismissed by manager after review." if action == "dismiss" else "Verified and resolved."
+            resolution_entry = f"[{action_label} by {actor_name} on {timestamp_str}]: {notes or default_note}"
             event.recommended_action = f"{resolution_entry}\n\nPrescribed Action:\n{event.recommended_action}"
+        elif action == "acknowledge":
+            acknowledgement = f"[Acknowledged by {actor_name} on {timestamp_str}]: {notes or 'Finding acknowledged for follow-up.'}"
+            event.recommended_action = f"{acknowledgement}\n\n{event.recommended_action}"
         elif action == "request_changes":
             # If associated with a handover in submitted / under_review, change status
             project = event.project or db.query(Project).filter(Project.id == event.project_id).first()
@@ -629,7 +646,12 @@ class SentinelService:
         # Audit log entry
         audit = AuditLog(
             id=generate_uuid("aud-"),
-            action="RESOLVE_SENTINEL_FINDING" if action == "resolve" else "SENTINEL_REQUEST_CHANGES",
+            action=(
+                "RESOLVE_SENTINEL_FINDING" if action == "resolve"
+                else "DISMISS_SENTINEL_FINDING" if action == "dismiss"
+                else "ACKNOWLEDGE_SENTINEL_FINDING" if action == "acknowledge"
+                else "SENTINEL_REQUEST_CHANGES"
+            ),
             entity_type="SENTINEL_EVENT",
             entity_id=event.id,
             details={

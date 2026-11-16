@@ -1,6 +1,7 @@
 import React from 'react'
 import type { HandoverItem, RiskAlert, KnowledgeNode } from '../types'
 import { fetchProjects } from '../services/api'
+import { Hero3D } from './Hero3D'
 import {
   ShieldAlert,
   BookOpen,
@@ -53,7 +54,22 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const remainingWork = handovers.flatMap((h) => (h.pending_tasks || []).map((task) => ({ id: `${h.id}-${task}`, task, project: h.project_name || h.employee_name })))
 
   if (managerMode) return <div className="section-container manager-dashboard">
-    <section className="manager-welcome card"><span className="hero-badge">MANAGER WORKSPACE</span><h2>Team projects and handovers</h2><p>Welcome, {managerName}. Review employee updates, keep important project notes together, and share each handover with the right role.</p><div className="manager-dashboard-actions"><button className="primary-btn" onClick={() => setActiveTab('projects')}><FolderKanban size={16} /> Manage projects</button><button className="secondary-btn" onClick={() => setActiveTab('handovers')}><UserCheck size={16} /> Employee handovers</button></div></section>
+    <section className="manager-welcome card">
+      <div className="manager-welcome-layout">
+        <div className="manager-welcome-content">
+          <span className="hero-badge">MANAGER WORKSPACE</span>
+          <h2>Team projects and handovers</h2>
+          <p>Welcome, {managerName}. Review employee updates, keep important project notes together, and share each handover with the right role.</p>
+          <div className="manager-dashboard-actions">
+            <button className="primary-btn" onClick={() => setActiveTab('projects')}><FolderKanban size={16} /> Manage projects</button>
+            <button className="secondary-btn" onClick={() => setActiveTab('handovers')}><UserCheck size={16} /> Employee handovers</button>
+          </div>
+        </div>
+        <div className="manager-welcome-3d" aria-hidden="true">
+          <Hero3D height={190} width={190} />
+        </div>
+      </div>
+    </section>
     <div className="manager-summary-grid"><button className="manager-summary-card" onClick={() => setActiveTab('projects')}><FolderKanban size={18} /><span>Projects</span><strong>{projectCount ?? '—'}</strong></button><button className="manager-summary-card" onClick={() => setActiveTab('handovers')}><UserCheck size={18} /><span>Employee handovers</span><strong>{handovers.length}</strong></button><button className="manager-summary-card" onClick={() => setActiveTab('handovers')}><CircleDashed size={18} /><span>Pending review / work</span><strong>{handovers.filter((h) => h.status !== 'completed').length + remainingTasks}</strong></button></div>
     <section className="manager-notes-panel card"><div className="card-header-clean"><div className="col-title-group"><FileText size={18} /><h3>Important employee notes</h3></div><button className="text-link" onClick={() => setActiveTab('handovers')}>Open handover engine →</button></div>{handovers.filter((h) => h.important_notes?.trim()).slice(0, 6).map((h) => <article className="manager-note-row" key={h.id}><div><strong>{h.project_name || 'Project'} · {h.employee_name}</strong><small>{h.role} · {h.status.replace('_', ' ')}</small></div><p>{h.important_notes}</p></article>)}{!handovers.some((h) => h.important_notes?.trim()) && <p className="empty-subtext">Important notes from employee handovers will appear here.</p>}</section>
   </div>
@@ -83,6 +99,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               <span>Review Sentinel Risks</span>
             </button>
           </div>
+        </div>
+        <div className="hero-3d-visual dashboard-hero-reticle" aria-hidden="true">
+          <div className="dashboard-reticle-core" />
+          <div className="dashboard-reticle-orbit" />
         </div>
       </div>
 

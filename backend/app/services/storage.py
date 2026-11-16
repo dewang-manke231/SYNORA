@@ -160,8 +160,10 @@ class SupabaseStorageProvider(StorageProvider):
             headers=self._auth_headers(),
         )
 
-        # Ensure private bucket exists
-        self._ensure_bucket()
+        # The bucket is provisioned as deployment infrastructure. Avoid making
+        # outbound calls or attempting schema-level bucket creation during app
+        # import/startup; this is unreliable on hosted PostgreSQL and prevents
+        # tests/health checks from starting when the storage API is unavailable.
 
     def _ensure_dns_resolution(self):
         """Ensures that the Supabase domain resolves even when local ISP/LAN DNS caches negatively."""

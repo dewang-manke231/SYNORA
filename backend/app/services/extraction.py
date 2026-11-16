@@ -130,6 +130,7 @@ class ExtractionService:
         notes: Optional[str] = None,
         modified_label: Optional[str] = None,
         modified_details: Optional[str] = None,
+        modified_owner: Optional[str] = None,
     ) -> ExtractedKnowledge:
         """
         Records human verification decision, updates node status,
@@ -150,6 +151,8 @@ class ExtractionService:
                 node.label = modified_label
             if modified_details:
                 node.details = modified_details
+            if modified_owner is not None:
+                node.owner = modified_owner.strip() or None
 
         # Clear review flag if explicitly verified or modified by human
         if node.metadata_tags:

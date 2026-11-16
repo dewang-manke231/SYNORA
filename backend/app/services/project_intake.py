@@ -83,6 +83,11 @@ def inspect_project_archive(archive_bytes: bytes) -> Tuple[List[Dict[str, Any]],
                 raise ProjectArchiveError("ZIP contains an unsafe path; no files were imported.")
             if info.is_dir():
                 continue
+            if info.file_size == 0:
+                # Empty source files are common (for example __init__.py) and
+                # cannot produce useful chunks; skip them without aborting intake.
+                skipped += 1
+                continue
             total_expanded += info.file_size
             if total_expanded > MAX_EXPANDED_BYTES:
                 raise ProjectArchiveError("ZIP expands beyond the 100 MB uncompressed limit.")

@@ -8,6 +8,7 @@ import type {
   RiskAlert,
   SentinelOverview,
   SentinelScanResponse,
+  SentinelScanHistoryItem,
   SentinelRemediatePayload,
   SentinelRemediateResponse,
   KnowledgeNode,
@@ -44,7 +45,6 @@ import type {
 
 const VITE_API_URL = (import.meta.env.VITE_API_URL as string | undefined)?.replace(/\/$/, '')
 const API_BASE = VITE_API_URL ? `${VITE_API_URL}/api/v1` : '/api/v1'
-const API_CONFIGURATION_ERROR = 'The API server is not configured for this deployment. Set VITE_API_URL in Vercel to the public Synora backend URL, then redeploy.'
 const PROJECT_CACHE_TTL_MS = 20_000
 const AUTH_REQUEST_TIMEOUT_MS = 10_000
 let projectsCache: { token: string; expiresAt: number; rows: ProjectRecord[] } | null = null
@@ -109,7 +109,6 @@ export async function authFetch(input: RequestInfo | URL, init: RequestInit = {}
 }
 
 export async function loginUser(payload: LoginPayload): Promise<AuthTokenResponse> {
-  if (import.meta.env.PROD && !VITE_API_URL) throw new Error(API_CONFIGURATION_ERROR)
   const controller = new AbortController()
   const timeout = window.setTimeout(() => controller.abort(), AUTH_REQUEST_TIMEOUT_MS)
   let res: Response
@@ -143,7 +142,6 @@ export interface PublicDemoCredentials {
 }
 
 export async function fetchPublicDemoCredentials(): Promise<PublicDemoCredentials> {
-  if (import.meta.env.PROD && !VITE_API_URL) throw new Error(API_CONFIGURATION_ERROR)
   const controller = new AbortController()
   const timeout = window.setTimeout(() => controller.abort(), AUTH_REQUEST_TIMEOUT_MS)
   let res: Response
@@ -348,10 +346,11 @@ export async function extractProjectZip(
 }
 
 // Handover APIs
-export async function fetchHandovers(status?: string, assignedTo?: string): Promise<HandoverItem[]> {
+export async function fetchHandovers(status?: string, assignedTo?: string, projectId?: string): Promise<HandoverItem[]> {
   const params = new URLSearchParams()
   if (status) params.append('status', status)
   if (assignedTo) params.append('assigned_to', assignedTo)
+  if (projectId) params.append('project_id', projectId)
   const queryStr = params.toString() ? `?${params.toString()}` : ''
   const res = await authFetch(`${API_BASE}/handovers/${queryStr}`)
   if (!res.ok) throw new Error('Failed to load handovers')
@@ -548,6 +547,12 @@ export async function triggerSentinelScan(payload?: {
   return res.json()
 }
 
+export async function fetchSentinelScanHistory(projectId: string): Promise<SentinelScanHistoryItem[]> {
+  const res = await authFetch(`${API_BASE}/sentinel/history?project_id=${encodeURIComponent(projectId)}`)
+  if (!res.ok) throw new Error('Failed to load Sentinel scan history')
+  return res.json()
+}
+
 export async function remediateSentinelRisk(
   riskId: string,
   payload: SentinelRemediatePayload
@@ -616,6 +621,7 @@ export async function verifyKnowledgeNode(
     notes?: string
     modified_label?: string
     modified_details?: string
+    modified_owner?: string
   }
 ): Promise<KnowledgeNode> {
   const res = await authFetch(`${API_BASE}/knowledge/nodes/${encodeURIComponent(nodeId)}/verify`, {
